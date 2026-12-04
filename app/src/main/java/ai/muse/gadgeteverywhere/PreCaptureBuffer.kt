@@ -79,7 +79,20 @@ object PreCaptureBuffer {
      * including cacheDir, so vision consumers must use this variant.)
      */
     fun writeSnapshotToWorkspace(context: Context): String? {
-        val bytes = captureCurrentFrameAsJpeg() ?: return null
+        // Workspace snapshots are forwarded to Muse, so keep them small:
+        // re-encode at 512x384 / quality 60 (roughly half the bytes) so a
+        // single bounded file read - or the inline copy the forwarder
+        // embeds - stays fast.
+        val source = captureCurrentFrameAsJpeg() ?: return null
+        val bytes = try {
+            val bmp = android.graphics.BitmapFactory.decodeByteArray(source, 0, source.size)
+            if (bmp != null && bmp.width > 512) {
+                val scaled = Bitmap.createScaledBitmap(bmp, 512, 384, true)
+                val out = java.io.ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 60, out)
+                out.toByteArray()
+            } else source
+        } catch (e: Exception) { source }
         return try {
             val relative = "camera/precapture-${System.currentTimeMillis()}.jpg"
             val file = DeviceBridge.workspaceFile(context, relative)

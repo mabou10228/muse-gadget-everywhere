@@ -95,7 +95,8 @@ class VoiceActivity : Activity(), RecognitionListener {
     private val BEEP_STREAMS = intArrayOf(
         AudioManager.STREAM_MUSIC, AudioManager.STREAM_NOTIFICATION,
         AudioManager.STREAM_SYSTEM, AudioManager.STREAM_DTMF,
-        AudioManager.STREAM_VOICE_CALL, AudioManager.STREAM_ASSISTANT,
+        AudioManager.STREAM_VOICE_CALL, 11, // STREAM_ASSISTANT (system API, not in the public SDK)
+        AudioManager.STREAM_RING, AudioManager.STREAM_ACCESSIBILITY,
     )
     private fun setBeepsMuted(muted: Boolean) {
         if (Build.VERSION.SDK_INT < 23) return
