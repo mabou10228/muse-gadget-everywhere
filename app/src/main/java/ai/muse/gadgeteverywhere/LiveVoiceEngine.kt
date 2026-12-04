@@ -206,8 +206,13 @@ class LiveVoiceEngine(private val context: Context) : RecognitionListener {
         if (!running || !listening || echoGuarded || suspended) return
         val text = lastPartialText.trim()
         if (text.isEmpty()) return
+        // Only a flat, trailing-off ending (continuation intonation)
+        // earns extra patience, and only +1 s: a rising final contour
+        // in Japanese is usually a question, which is complete and
+        // must not be delayed, and a falling ending is a plain
+        // statement. Conversation speed wins over prosody cleverness.
         val stableMs = when (prosody.lastEnding) {
-            ProsodyMonitor.Ending.LEVEL, ProsodyMonitor.Ending.RISING -> 4_500L
+            ProsodyMonitor.Ending.LEVEL -> 3_500L
             else -> 2_500L
         }
         if (System.currentTimeMillis() - lastPartialAtMs < stableMs) return

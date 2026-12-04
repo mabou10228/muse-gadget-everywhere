@@ -439,8 +439,13 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         // Prosody: a falling final contour commits promptly; a level or
         // rising tail (continuation / question contour) gets more
         // patience before the app decides the utterance is over.
+        // Only a flat, trailing-off ending (continuation intonation)
+        // earns extra patience, and only +1 s: a rising final contour
+        // in Japanese is usually a question, which is complete and
+        // must not be delayed, and a falling ending is a plain
+        // statement. Conversation speed wins over prosody cleverness.
         val stableMs = when (prosody.lastEnding) {
-            ProsodyMonitor.Ending.LEVEL, ProsodyMonitor.Ending.RISING -> 4_500L
+            ProsodyMonitor.Ending.LEVEL -> 3_500L
             else -> 2_500L
         }
         if (System.currentTimeMillis() - lastPartialAtMs < stableMs) return

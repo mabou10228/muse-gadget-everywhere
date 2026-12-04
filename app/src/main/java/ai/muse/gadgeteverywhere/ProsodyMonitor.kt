@@ -18,8 +18,10 @@ import kotlin.math.sqrt
  * statement, while a level or rising tail reads as a continuation
  * (the speaker paused mid-thought) or a question contour. The
  * self-endpointing logic uses [lastEnding] to decide how long to wait
- * before committing a stable partial transcript: falling ends commit
- * promptly, level/rising ends get extra patience.
+ * before committing a stable partial transcript. Only a level ending
+ * earns extra patience (+1 s): a rising final contour is usually a
+ * complete question and a falling one a complete statement, and
+ * neither may be delayed - conversation speed wins.
  *
  * Everything here is best-effort: any failure leaves [lastEnding] at
  * UNKNOWN and callers behave exactly as if the monitor did not exist.
