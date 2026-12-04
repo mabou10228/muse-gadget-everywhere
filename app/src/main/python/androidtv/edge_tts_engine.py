@@ -21,12 +21,15 @@ def warmup() -> str:
     return "ok"
 
 
-def synthesize(text: str, voice: str, out_path: str) -> str:
+DEFAULT_RATE = "+12%"
+
+
+def synthesize(text: str, voice: str, out_path: str, rate: str = DEFAULT_RATE) -> str:
     import edge_tts
 
     async def run() -> int:
         audio = bytearray()
-        communicate = edge_tts.Communicate(text, voice or DEFAULT_VOICE)
+        communicate = edge_tts.Communicate(text, voice or DEFAULT_VOICE, rate=rate)
         async for chunk in communicate.stream():
             if chunk.get("type") == "audio":
                 audio.extend(chunk["data"])

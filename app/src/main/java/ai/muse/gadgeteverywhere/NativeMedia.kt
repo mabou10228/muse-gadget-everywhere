@@ -304,7 +304,7 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
     fun speakFiller(): JSONObject {
         if (speechState == "speaking" || speechState == "synthesizing" || speechState == "queued") return speechStatus()
         if (!AppSettings.read(context).optBoolean("edge_tts", true)) return speechStatus()
-        val cached = FILLER_TEXTS.indices.map { "speech/filler-$it.mp3" }
+        val cached = FILLER_TEXTS.indices.map { "speech/filler12-$it.mp3" }
             .filter { try { DeviceBridge.workspaceFile(context, it).isFile } catch (_: Exception) { false } }
         if (cached.isEmpty()) {
             // First time: synthesise the first filler now and the rest in
@@ -314,10 +314,10 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
                     Startup.ensurePython(context)
                     val module = Python.getInstance().getModule("androidtv.edge_tts_engine")
                     FILLER_TEXTS.forEachIndexed { index, filler ->
-                        val file = DeviceBridge.workspaceFile(context, "speech/filler-$index.mp3")
+                        val file = DeviceBridge.workspaceFile(context, "speech/filler12-$index.mp3")
                         file.parentFile?.mkdirs()
                         if (!file.isFile) module.callAttr("synthesize", filler, EDGE_DEFAULT_VOICE, file.absolutePath)
-                        if (index == 0) mainHandler.post { playFiller("speech/filler-0.mp3") }
+                        if (index == 0) mainHandler.post { playFiller("speech/filler12-0.mp3") }
                     }
                 } catch (_: Exception) { }
             }
