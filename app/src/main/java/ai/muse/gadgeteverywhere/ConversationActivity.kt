@@ -911,8 +911,8 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         // voice over the speaker playback, and how many consecutive
         // 1024-sample reads (~64 ms each) it must persist. Field tuning
         // may adjust these after real-device tests.
-        private const val BARGE_RMS_TRIGGER = 3500.0
-        private const val GATE_RMS_TRIGGER = 2500.0
+        private const val BARGE_RMS_TRIGGER = 1300.0
+        private const val GATE_RMS_TRIGGER = 800.0
         private const val BARGE_CONSECUTIVE_READS = 3
         // Standing instruction attached to every voice.text sent from
         // this screen, so replies suit live spoken conversation.
