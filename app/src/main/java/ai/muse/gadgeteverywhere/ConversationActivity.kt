@@ -150,6 +150,9 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     // level (RMS above threshold for several consecutive reads) cancels
     // the TTS and hands the floor back to the user.
     @Volatile private var bargeMonitorRunning = false
+    @Volatile private var bargePeakRms = 0.0
+    @Volatile private var bargeSource = -1
+    @Volatile private var bargeTriggered = false
     private var bargeRecord: AudioRecord? = null
     @android.annotation.SuppressLint("MissingPermission")
     private fun startBargeMonitor() {
@@ -167,15 +170,23 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
                 // VOICE_COMMUNICATION first: it enables the platform's
                 // echo cancellation, which suppresses Muse's own
                 // playback in the monitor so the user's voice stands out.
+                // MIC first: the raw feed is known to carry the user's
+                // voice. The echo-cancelled communication source is only
+                // a fallback - on this hardware it can suppress the
+                // user's onset together with the playback.
+                var usedSource = MediaRecorder.AudioSource.MIC
                 record = try {
-                    AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT, minBuffer * 2)
+                    AudioRecord(MediaRecorder.AudioSource.MIC, rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT, minBuffer * 2)
                 } catch (_: Exception) {
+                    usedSource = MediaRecorder.AudioSource.VOICE_RECOGNITION
                     try {
                         AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT, minBuffer * 2)
                     } catch (_: Exception) {
-                        AudioRecord(MediaRecorder.AudioSource.MIC, rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT, minBuffer * 2)
+                        usedSource = MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                        AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT, minBuffer * 2)
                     }
                 }
+                bargeSource = usedSource
                 if (record.state != AudioRecord.STATE_INITIALIZED) { record.release(); return@thread }
                 bargeRecord = record
                 record.startRecording()
@@ -187,24 +198,23 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
                 // (~130 ms) interrupts. A fixed threshold either never
                 // fired at low playback volume or fired on the playback
                 // itself at high volume.
-                var baseline = 0.0
                 while (bargeMonitorRunning) {
                     val read = record.read(buffer, 0, buffer.size)
                     if (read <= 0) continue
                     var sum = 0.0
                     for (i in 0 until read) sum += buffer[i].toDouble() * buffer[i]
                     val rms = kotlin.math.sqrt(sum / read)
-                    val trigger = maxOf(BARGE_RMS_FLOOR, baseline * 2.0)
-                    if (rms > trigger) {
+                    if (rms > bargePeakRms) bargePeakRms = rms
+                    if (rms > BARGE_RMS_TRIGGER) {
                         loudReads++
                         if (loudReads >= BARGE_CONSECUTIVE_READS) {
+                            bargeTriggered = true
                             bargeMonitorRunning = false
                             main.post { interruptMuse() }
                             break
                         }
                     } else {
                         loudReads = 0
-                        baseline = if (baseline == 0.0) rms else baseline * 0.9 + rms * 0.1
                     }
                 }
             } catch (_: Exception) { /* monitor is best-effort; manual interrupt remains */ }
@@ -215,7 +225,15 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
             }
         }
     }
-    private fun stopBargeMonitor() { bargeMonitorRunning = false }
+    private fun stopBargeMonitor() {
+        bargeMonitorRunning = false
+        if (bargePeakRms > 0.0) {
+            DeviceBridge.current?.emit("barge.debug", JSONObject()
+                .put("peak_rms", bargePeakRms.toInt()).put("source", bargeSource).put("triggered", bargeTriggered))
+        }
+        bargePeakRms = 0.0
+        bargeTriggered = false
+    }
     private fun interruptMuse() {
         stopBargeMonitor()
         LocalClient.execute(this, "speech.stop", JSONObject()) { }
@@ -541,8 +559,8 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         // voice over the speaker playback, and how many consecutive
         // 1024-sample reads (~64 ms each) it must persist. Field tuning
         // may adjust these after real-device tests.
-        private const val BARGE_RMS_FLOOR = 2200.0
-        private const val BARGE_CONSECUTIVE_READS = 2
+        private const val BARGE_RMS_TRIGGER = 3500.0
+        private const val BARGE_CONSECUTIVE_READS = 3
         // Standing instruction attached to every voice.text sent from
         // this screen, so replies suit live spoken conversation.
         private const val LIVE_VOICE_INSTRUCTION = "※Live音声対話モード：あなたはユーザーの優秀な秘書・アシスタントとして、丁寧で落ち着いた敬語で応答してください。音声で聞き取りやすいようマークダウン記号や箇条書きは使わず、原則として2〜3文以内で簡潔に要点を答えてください（ただしユーザーから詳細な説明や長い解説を求められた場合のみ、必要な分量をしっかり説明してください）。"
