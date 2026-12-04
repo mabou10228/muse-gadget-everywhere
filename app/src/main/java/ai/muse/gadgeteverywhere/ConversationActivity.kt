@@ -251,7 +251,14 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
                 shape = android.graphics.drawable.GradientDrawable.OVAL
                 setColor(getColor(R.color.accent))
             }
-            setPadding(40, 40, 40, 40)
+            val size = (84 * resources.displayMetrics.density).toInt()
+            val pad = (22 * resources.displayMetrics.density).toInt()
+            layoutParams = android.widget.LinearLayout.LayoutParams(size, size).apply {
+                gravity = android.view.Gravity.CENTER_HORIZONTAL
+                topMargin = (12 * resources.displayMetrics.density).toInt()
+            }
+            setPadding(pad, pad, pad, pad)
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
             contentDescription = getString(R.string.conversation_start)
             setOnClickListener { if (conversationOn) stopConversation() else startConversation() }
         }
