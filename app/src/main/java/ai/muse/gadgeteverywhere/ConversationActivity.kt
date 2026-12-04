@@ -200,17 +200,18 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         thread.start()
         worker = Handler(thread.looper)
         val (scroll, content) = Ui.screenFrame(this)
-        content.addView(Ui.twoToneTitle(this, getString(R.string.conversation_title), "", 28f))
-        content.addView(Ui.bodyText(this).apply { text = getString(R.string.conversation_help) })
+        // Minimal, Gemini Live-style layout: camera view, live captions,
+        // one small status line, and the two controls. No title, no
+        // explanation text.
         preview = TextureView(this).apply {
             surfaceTextureListener = this@ConversationActivity
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (260 * resources.displayMetrics.density).toInt())
         }
         content.addView(preview)
-        status = Ui.bodyText(this)
-        content.addView(status)
         transcript = Ui.bodyText(this, 18f)
         content.addView(transcript)
+        status = Ui.bodyText(this)
+        content.addView(status)
         toggle = Ui.primaryButton(this, getString(R.string.conversation_start)).apply {
             setOnClickListener { if (conversationOn) stopConversation() else startConversation() }
         }
