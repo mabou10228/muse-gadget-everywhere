@@ -147,14 +147,13 @@ class LiveVoiceEngine(private val context: Context) : RecognitionListener {
         lastCallbackMs = System.currentTimeMillis()
         pendingFramePath = null
         if (PreCaptureBuffer.isFresh()) {
-            PreCaptureBuffer.writeSnapshotToWorkspace(context) { path ->
-                if (path != null) {
-                    pendingFramePath = path
-                    LocalClient.execute(context, "events.emit", JSONObject()
-                        .put("type", "camera.captured")
-                        .put("data", JSONObject().put("path", path).put("precapture", true).put("trigger", "speech"))
-                        .put("notify", true).put("ttl_s", 300)) { }
-                }
+            val path = PreCaptureBuffer.writeSnapshotToWorkspace(context)
+            if (path != null) {
+                pendingFramePath = path
+                LocalClient.execute(context, "events.emit", JSONObject()
+                    .put("type", "camera.captured")
+                    .put("data", JSONObject().put("path", path).put("precapture", true).put("trigger", "speech"))
+                    .put("notify", true).put("ttl_s", 300)) { }
             }
         }
     }
