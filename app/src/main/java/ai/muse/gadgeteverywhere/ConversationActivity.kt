@@ -476,7 +476,9 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     // device; log every playback's usage/content type while the
     // conversation runs so the beep can be identified from Logcat.
     private var playbackCallback: AudioManager.AudioPlaybackCallback? = null
+    @android.annotation.SuppressLint("NewApi")
     private fun registerPlaybackLog() {
+        if (android.os.Build.VERSION.SDK_INT < 26) return
         if (playbackCallback != null) return
         val cb = object : AudioManager.AudioPlaybackCallback() {
             override fun onPlaybackConfigChanged(configs: MutableList<android.media.AudioPlaybackConfiguration>?) {
@@ -489,6 +491,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         playbackCallback = cb
         try { audioManager.registerAudioPlaybackCallback(cb, main) } catch (_: Exception) { }
     }
+    @android.annotation.SuppressLint("NewApi")
     private fun unregisterPlaybackLog() {
         playbackCallback?.let { try { audioManager.unregisterAudioPlaybackCallback(it) } catch (_: Exception) { } }
         playbackCallback = null
