@@ -2,6 +2,8 @@ package ai.muse.gadgeteverywhere
 
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import androidx.media3.common.AudioAttributes
@@ -11,10 +13,12 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
+import com.chaquo.python.Python
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Executors
 
 /** Main-looper-owned playback and speech, with observable asynchronous jobs. */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -30,6 +34,22 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
     @Volatile private var speechReady = false
     @Volatile private var speechState = "initializing"
     @Volatile private var speechJob = ""
+    // Edge TTS (online, ja-JP-NanamiNeural by default): synthesis runs on
+    // a worker thread through the bundled Python runtime; the MP3 plays
+    // on this dedicated player. speechStatus/stop keep the same contract
+    // as Android TTS, so the conversation screen's echo guard and
+    // barge-in keep working. Any edge failure falls back to Android TTS.
+    private val speechPlayer: ExoPlayer = ExoPlayer.Builder(context).build().apply {
+        setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_SPEECH).build(), true)
+    }
+    private val speechExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile private var speechEngine = ""
+    @Volatile private var speechVoice = ""
+    @Volatile private var edgePlayed = false
+    @Volatile private var edgeFallbackText: String? = null
+    @Volatile private var edgeFallbackLocale: Locale? = null
+    @Volatile private var edgeFallbackRate: Double = 1.0
 
     init {
         player.addListener(object : Player.Listener {
@@ -43,6 +63,35 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
             override fun onPlayerError(error: PlaybackException) {
                 mediaError = error.errorCodeName
                 emit("media.error", JSONObject().put("job_id", mediaJob).put("error", mediaError))
+            }
+        })
+        speechPlayer.addListener(object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying && speechEngine == EDGE_ENGINE) {
+                    edgePlayed = true
+                    speechState = "speaking"
+                    GadgetService.playbackActive(true, "speech")
+                }
+            }
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_ENDED && speechEngine == EDGE_ENGINE) {
+                    speechState = "completed"
+                    GadgetService.playbackActive(false, "speech")
+                    emit("speech.completed", JSONObject().put("job_id", speechJob))
+                }
+            }
+            override fun onPlayerError(error: PlaybackException) {
+                if (speechEngine != EDGE_ENGINE) return
+                GadgetService.playbackActive(false, "speech")
+                if (!edgePlayed && edgeFallbackText != null) {
+                    // Playback never started: fall back to Android TTS.
+                    val text = edgeFallbackText; val locale = edgeFallbackLocale; val rate = edgeFallbackRate
+                    edgeFallbackText = null
+                    if (text != null && locale != null) speakWithAndroidTts(text, locale, rate)
+                } else {
+                    speechState = "error"
+                    emit("speech.error", JSONObject().put("job_id", speechJob))
+                }
             }
         })
         tts = TextToSpeech(context) { code ->
@@ -126,27 +175,90 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
         .put("volume", player.volume.toDouble()).put("error", mediaError ?: JSONObject.NULL)
 
     fun speak(params: JSONObject): JSONObject {
-        require(speechReady) { "TTS engine unavailable or still initializing; install a voice in Android settings" }
         val text = params.getString("text")
         require(text.isNotBlank() && text.length <= TextToSpeech.getMaxSpeechInputLength()) { "speech text is empty or too long" }
         val locale = Locale.forLanguageTag(params.optString("language", Locale.getDefault().toLanguageTag()))
-        require((tts?.isLanguageAvailable(locale) ?: -1) >= TextToSpeech.LANG_AVAILABLE) { "requested TTS language is unavailable" }
         val rate = params.optDouble("rate", 1.0)
         require(rate.isFinite() && rate in 0.5..2.0) { "rate must be 0.5..2.0" }
+        val voice = params.optString("voice", "")
+        val edgeEnabled = AppSettings.read(context).optBoolean("edge_tts", true)
+        val edgeVoice = when {
+            voice.isNotEmpty() -> voice
+            locale.language == "ja" -> EDGE_DEFAULT_VOICE
+            else -> ""
+        }
+        if (edgeEnabled && edgeVoice.isNotEmpty()) {
+            speakWithEdge(text, edgeVoice, locale, rate)
+        } else {
+            speechEngine = ""
+            speechVoice = ""
+            speakWithAndroidTts(text, locale, rate)
+        }
+        return speechStatus()
+    }
+
+    private fun speakWithEdge(text: String, voice: String, locale: Locale, rate: Double) {
+        val job = UUID.randomUUID().toString()
+        speechJob = job
+        speechEngine = EDGE_ENGINE
+        speechVoice = voice
+        edgePlayed = false
+        edgeFallbackText = text
+        edgeFallbackLocale = locale
+        edgeFallbackRate = rate
+        speechState = "synthesizing"
+        speechExecutor.execute {
+            try {
+                Startup.ensurePython(context)
+                val relative = "speech/edge-$job.mp3"
+                val file = DeviceBridge.workspaceFile(context, relative)
+                file.parentFile?.mkdirs()
+                Python.getInstance().getModule("androidtv.edge_tts_engine")
+                    .callAttr("synthesize", text, voice, file.absolutePath)
+                mainHandler.post {
+                    if (speechJob != job || speechState == "stopped") return@post
+                    speechState = "queued"
+                    speechPlayer.setMediaItem(MediaItem.fromUri(DeviceBridge.resourceUri(context, relative)))
+                    speechPlayer.prepare()
+                    speechPlayer.play()
+                }
+            } catch (_: Exception) {
+                mainHandler.post {
+                    if (speechJob != job || speechState == "stopped") return@post
+                    // Network or synthesis failure: Android TTS takes over.
+                    edgeFallbackText = null
+                    speechEngine = ""
+                    speechVoice = ""
+                    try { speakWithAndroidTts(text, locale, rate) } catch (_: Exception) {
+                        speechState = "error"
+                        emit("speech.error", JSONObject().put("job_id", job))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun speakWithAndroidTts(text: String, locale: Locale, rate: Double) {
+        require(speechReady) { "TTS engine unavailable or still initializing; install a voice in Android settings" }
+        require((tts?.isLanguageAvailable(locale) ?: -1) >= TextToSpeech.LANG_AVAILABLE) { "requested TTS language is unavailable" }
         tts?.language = locale
         tts?.setSpeechRate(rate.toFloat())
         speechJob = UUID.randomUUID().toString()
         speechState = "queued"
         require(tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, speechJob) == TextToSpeech.SUCCESS) { "TTS rejected the utterance" }
-        return speechStatus()
     }
 
     fun speechStatus(): JSONObject = JSONObject().put("ready", speechReady).put("state", speechState)
-        .put("job_id", speechJob).put("engine", tts?.defaultEngine ?: JSONObject.NULL)
+        .put("job_id", speechJob)
+        .put("engine", if (speechEngine.isNotEmpty()) speechEngine else tts?.defaultEngine ?: JSONObject.NULL)
+        .put("voice", if (speechVoice.isNotEmpty()) speechVoice else tts?.voice?.name ?: JSONObject.NULL)
         .put("language", tts?.voice?.locale?.toLanguageTag() ?: JSONObject.NULL)
 
     fun stopSpeech(): JSONObject {
         tts?.stop()
+        speechPlayer.stop()
+        speechPlayer.clearMediaItems()
+        edgeFallbackText = null
         speechState = "stopped"
         GadgetService.playbackActive(false, "speech")
         return speechStatus()
@@ -155,9 +267,16 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
     fun close() {
         tts?.stop()
         tts?.shutdown()
+        speechExecutor.shutdownNow()
+        speechPlayer.release()
         mediaSession.release()
         player.release()
         GadgetService.playbackActive(false)
         GadgetService.playbackActive(false, "speech")
+    }
+
+    companion object {
+        private const val EDGE_ENGINE = "microsoft-edge-tts"
+        private const val EDGE_DEFAULT_VOICE = "ja-JP-NanamiNeural"
     }
 }

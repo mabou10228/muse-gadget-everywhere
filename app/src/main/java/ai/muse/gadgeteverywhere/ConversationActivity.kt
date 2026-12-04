@@ -112,13 +112,13 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
             LocalClient.execute(this@ConversationActivity, "speech.status", JSONObject()) { result ->
                 val state = result.optJSONObject("payload")?.optString("state") ?: ""
                 if (!conversationOn) return@execute
-                if ((state == "speaking" || state == "queued") && listening) {
+                if ((state == "speaking" || state == "queued" || state == "synthesizing") && listening) {
                     echoGuarded = true
                     guardCancelling = true
                     recognizer?.cancel()
                     listening = false
                     startBargeMonitor()
-                } else if (state != "speaking" && state != "queued" && echoGuarded) {
+                } else if (state != "speaking" && state != "queued" && state != "synthesizing" && echoGuarded) {
                     echoGuarded = false
                     stopBargeMonitor()
                     if (!listening) startListening()

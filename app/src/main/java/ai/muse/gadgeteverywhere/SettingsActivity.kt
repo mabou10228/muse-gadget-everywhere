@@ -56,11 +56,11 @@ class SettingsActivity : Activity() {
         }
         // This app uses a platform theme; SwitchCompat lacks required text/style attributes.
         @android.annotation.SuppressLint("UseSwitchCompatOrMaterialCode")
-        fun toggle(key: String, label: Int) {
+        fun toggle(key: String, label: Int, default: Boolean = false) {
             val control = Switch(this).apply {
                 text = getString(label)
                 setTextColor(getColor(R.color.ink))
-                isChecked = config.optBoolean(key, false)
+                isChecked = config.optBoolean(key, default)
                 setPadding(0, 18, 0, 18)
             }
             toggles[key] = control
@@ -82,6 +82,7 @@ class SettingsActivity : Activity() {
         toggle("mqtt_publish", R.string.mqtt_publish)
         section(R.string.settings_privacy, R.string.settings_privacy_help)
         toggle("notify_muse", R.string.notify_muse)
+        toggle("edge_tts", R.string.edge_tts, true)
         toggle("developer", R.string.developer_mode)
         content.addView(Ui.primaryButton(this, getString(R.string.save_settings)).apply {
             setOnClickListener {

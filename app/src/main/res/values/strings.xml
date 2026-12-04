@@ -62,6 +62,7 @@
     <string name="mqtt_tls">Verify TLS for MQTT</string>
     <string name="mqtt_publish">Allow MQTT publishing</string>
     <string name="notify_muse">Forward device events and queued voice messages to Muse</string>
+    <string name="edge_tts">Use Microsoft edge-tts voice (Nanami, online) for speech, with Android TTS fallback</string>
     <string name="developer_mode">Trusted developer shell</string>
     <string name="developer_warning">Shell commands run as this app and can access pairing tokens, integration credentials and all app files. Enable only if you trust every command sent by Muse. File workspace restrictions do not isolate an enabled shell.</string>
     <string name="enable_developer">Enable trusted shell</string>
