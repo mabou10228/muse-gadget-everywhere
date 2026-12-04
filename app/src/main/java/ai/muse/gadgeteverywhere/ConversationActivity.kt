@@ -215,7 +215,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
             setOnClickListener { if (conversationOn) stopConversation() else startConversation() }
         }
         content.addView(toggle)
-        content.addView(Ui.secondaryButton(this, "Interrupt Muse").apply {
+        content.addView(Ui.secondaryButton(this, "Claudeを止める（割り込み）").apply {
             setOnClickListener { interruptMuse() }
         })
         setContentView(scroll)
@@ -367,7 +367,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
                 .put("session_window", HISTORY_WINDOW)
                 .apply { if (wantsImage) lastFramePath?.let { put("image_path", it) } })
             .put("notify", true).put("ttl_s", 300)) { }
-        status.text = if (wantsImage) "Sent to Muse (with image): $text" else "Sent to Muse: $text"
+        status.text = if (wantsImage) "Claudeに送信しました（画像つき）: $text" else "Claudeに送信しました: $text"
         // Thinking cue: if no reply has started within a moment, the
         // device itself plays a short cached Nanami filler so the wait
         // does not feel like a dead connection.

@@ -84,7 +84,7 @@ class ControlActivity : Activity() {
         // media, scenes, device tools) stays in the app but is only shown
         // while this switch is on.
         sidebar.addView(Switch(this).apply {
-            text = "Show advanced / developer tools"
+            text = getString(R.string.advanced_tools)
             setTextColor(getColor(R.color.ink_dim))
             textSize = 13f
             isChecked = advanced

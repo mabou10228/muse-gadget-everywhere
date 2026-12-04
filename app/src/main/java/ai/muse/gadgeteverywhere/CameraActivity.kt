@@ -82,7 +82,7 @@ class CameraActivity : Activity(), TextureView.SurfaceTextureListener {
                 else if (camera == null) openCamera() else capture()
             }
         })
-        content.addView(Ui.secondaryButton(this, "Use pre-captured frame").apply {
+        content.addView(Ui.secondaryButton(this, getString(R.string.precapture_use)).apply {
             setOnClickListener {
                 // Trigger path: no shutter, no session restart. Writes the
                 // buffered frame out and hands it over in the same relative
