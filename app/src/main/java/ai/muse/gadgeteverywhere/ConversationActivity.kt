@@ -445,6 +445,9 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     override fun onStart() {
         super.onStart()
         backgrounded = false
+        // This screen runs its own loop; the service's always-on engine
+        // stays suspended until the screen is destroyed.
+        LiveVoiceEngine.suspended = true
     }
     override fun onStop() {
         // Background continuation: the camera and preview stop with the
@@ -459,7 +462,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         if (!conversationOn) stopConversation()
         super.onStop()
     }
-    override fun onDestroy() { stopConversation(); recognizer?.destroy(); thread.quitSafely(); super.onDestroy() }
+    override fun onDestroy() { LiveVoiceEngine.suspended = false; stopConversation(); recognizer?.destroy(); thread.quitSafely(); super.onDestroy() }
     override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) { openCamera() }
     override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {}
     override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {}
