@@ -76,6 +76,30 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     private var recognizer: SpeechRecognizer? = null
     private var listening = false
     private var conversationOn = false
+    // Echo guard: while Muse is speaking (TTS), the microphone would pick
+    // the reply up as new input. Poll speech.status; cancel recognition
+    // while TTS is active and resume when it goes idle.
+    private var echoGuarded = false
+    private var guardCancelling = false
+    private val ttsGuard = object : Runnable {
+        override fun run() {
+            if (!conversationOn) return
+            LocalClient.execute(this@ConversationActivity, "speech.status", JSONObject()) { result ->
+                val state = result.optJSONObject("payload")?.optString("state") ?: ""
+                if (!conversationOn) return@execute
+                if ((state == "speaking" || state == "queued") && listening) {
+                    echoGuarded = true
+                    guardCancelling = true
+                    recognizer?.cancel()
+                    listening = false
+                } else if (state != "speaking" && state != "queued" && echoGuarded) {
+                    echoGuarded = false
+                    if (!listening) startListening()
+                }
+            }
+            main.postDelayed(this, 1000L)
+        }
+    }
     private val restartHandler = Handler(Looper.getMainLooper())
     private var pendingFramePath: String? = null
     private var lastFramePath: String? = null
@@ -113,10 +137,14 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         conversationOn = true
         toggle.text = getString(R.string.conversation_stop)
         if (camera == null) openCamera()
+        main.removeCallbacks(ttsGuard)
+        main.post(ttsGuard)
         startListening()
     }
     private fun stopConversation() {
         conversationOn = false
+        main.removeCallbacks(ttsGuard)
+        echoGuarded = false
         restartHandler.removeCallbacksAndMessages(null)
         unmuteBeeps()
         recognizer?.cancel()
@@ -227,6 +255,9 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     override fun onError(error: Int) {
         listening = false
         unmuteBeeps()
+        // A client error caused by the echo guard's own cancel is not a
+        // failure: the guard restarts listening when TTS goes idle.
+        if (guardCancelling && error == SpeechRecognizer.ERROR_CLIENT) { guardCancelling = false; return }
         status.text = getString(R.string.voice_error, error)
         if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || error == SpeechRecognizer.ERROR_CLIENT) stopConversation()
         else scheduleRestart(800L)
