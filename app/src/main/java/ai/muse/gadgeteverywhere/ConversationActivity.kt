@@ -11,6 +11,8 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -21,6 +23,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.view.Surface
 import android.view.TextureView
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -92,8 +95,10 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
                     guardCancelling = true
                     recognizer?.cancel()
                     listening = false
+                    startBargeMonitor()
                 } else if (state != "speaking" && state != "queued" && echoGuarded) {
                     echoGuarded = false
+                    stopBargeMonitor()
                     if (!listening) startListening()
                 }
             }
@@ -103,9 +108,69 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     private val restartHandler = Handler(Looper.getMainLooper())
     private var pendingFramePath: String? = null
     private var lastFramePath: String? = null
+    // Barge-in: while Muse speaks, a lightweight AudioRecord monitor
+    // watches the microphone level. A clearly louder-than-playback voice
+    // level (RMS above threshold for several consecutive reads) cancels
+    // the TTS and hands the floor back to the user.
+    @Volatile private var bargeMonitorRunning = false
+    private var bargeRecord: AudioRecord? = null
+    private fun startBargeMonitor() {
+        if (bargeMonitorRunning) return
+        bargeMonitorRunning = true
+        kotlin.concurrent.thread(name = "muse-barge-in") {
+            var record: AudioRecord? = null
+            try {
+                val rate = 16000
+                val minBuffer = AudioRecord.getMinBufferSize(rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT)
+                if (minBuffer <= 0) return@thread
+                record = try {
+                    AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT, minBuffer * 2)
+                } catch (_: Exception) {
+                    AudioRecord(MediaRecorder.AudioSource.MIC, rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT, minBuffer * 2)
+                }
+                if (record.state != AudioRecord.STATE_INITIALIZED) { record.release(); return@thread }
+                bargeRecord = record
+                record.startRecording()
+                val buffer = ShortArray(1024)
+                var loudReads = 0
+                while (bargeMonitorRunning) {
+                    val read = record.read(buffer, 0, buffer.size)
+                    if (read <= 0) continue
+                    var sum = 0.0
+                    for (i in 0 until read) sum += buffer[i].toDouble() * buffer[i]
+                    val rms = kotlin.math.sqrt(sum / read)
+                    if (rms > BARGE_RMS_THRESHOLD) {
+                        loudReads++
+                        if (loudReads >= BARGE_CONSECUTIVE_READS) {
+                            bargeMonitorRunning = false
+                            main.post { interruptMuse() }
+                            break
+                        }
+                    } else loudReads = 0
+                }
+            } catch (_: Exception) { /* monitor is best-effort; manual interrupt remains */ }
+            finally {
+                try { record?.stop() } catch (_: Exception) {}
+                record?.release()
+                if (bargeRecord === record) bargeRecord = null
+            }
+        }
+    }
+    private fun stopBargeMonitor() { bargeMonitorRunning = false }
+    private fun interruptMuse() {
+        stopBargeMonitor()
+        LocalClient.execute(this, "speech.stop", JSONObject()) { }
+        if (echoGuarded) {
+            echoGuarded = false
+            if (conversationOn && !listening) startListening()
+        }
+    }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        // The conversation screen must not let the device sleep: camera
+        // and microphone would stop with it.
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         thread.start()
         worker = Handler(thread.looper)
         val (scroll, content) = Ui.screenFrame(this)
@@ -124,6 +189,9 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
             setOnClickListener { if (conversationOn) stopConversation() else startConversation() }
         }
         content.addView(toggle)
+        content.addView(Ui.secondaryButton(this, "Interrupt Muse").apply {
+            setOnClickListener { interruptMuse() }
+        })
         setContentView(scroll)
     }
 
@@ -144,6 +212,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     private fun stopConversation() {
         conversationOn = false
         main.removeCallbacks(ttsGuard)
+        stopBargeMonitor()
         echoGuarded = false
         restartHandler.removeCallbacksAndMessages(null)
         unmuteBeeps()
@@ -241,7 +310,9 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         lastSentText = text
         lastSentAtMs = now
         LocalClient.execute(this, "events.emit", JSONObject()
-            .put("type", "voice.text").put("data", JSONObject().put("text", text).apply { lastFramePath?.let { put("image_path", it) } })
+            .put("type", "voice.text").put("data", JSONObject().put("text", text)
+                .put("context", LIVE_VOICE_INSTRUCTION)
+                .apply { lastFramePath?.let { put("image_path", it) } })
             .put("notify", true).put("ttl_s", 300)) { }
         status.text = "Sent to Muse: $text"
     }
@@ -252,14 +323,20 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         lastFramePath = pendingFramePath
         pendingFramePath = null
         if (text.isNotBlank()) {
+            transcript.setTextColor(getColor(R.color.ink))
             transcript.text = text
             if (conversationOn) sendTranscript(text)
         }
         scheduleRestart()
     }
     override fun onPartialResults(results: Bundle) {
+        // Live subtitles: show the in-progress recognition so the user can
+        // see their words being picked up; dimmed until the final result.
         val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
-        if (text.isNotBlank()) transcript.text = text
+        if (text.isNotBlank()) {
+            transcript.setTextColor(getColor(R.color.ink_dim))
+            transcript.text = text
+        }
     }
     override fun onError(error: Int) {
         listening = false
@@ -302,6 +379,10 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         openCamera()
         main.removeCallbacks(preCaptureLoop)
         main.post(preCaptureLoop)
+        // Opening this screen starts the conversation on its own; the
+        // button is only needed to stop and to restart after a stop that
+        // happened while this screen stayed in front.
+        if (!conversationOn) startConversation()
     }
     override fun onStop() {
         stopConversation()
@@ -315,4 +396,16 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {}
     override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {}
     override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean { closeCamera(); return true }
+
+    companion object {
+        // Barge-in tuning: RMS (of 32767) that counts as a deliberate
+        // voice over the speaker playback, and how many consecutive
+        // 1024-sample reads (~64 ms each) it must persist. Field tuning
+        // may adjust these after real-device tests.
+        private const val BARGE_RMS_THRESHOLD = 6000.0
+        private const val BARGE_CONSECUTIVE_READS = 3
+        // Standing instruction attached to every voice.text sent from
+        // this screen, so replies suit live spoken conversation.
+        private const val LIVE_VOICE_INSTRUCTION = "※Live音声対話モード：あなたはユーザーの優秀な秘書・アシスタントとして、丁寧で落ち着いた敬語で応答してください。音声で聞き取りやすいようマークダウン記号や箇条書きは使わず、原則として2〜3文以内で簡潔に要点を答えてください（ただしユーザーから詳細な説明や長い解説を求められた場合のみ、必要な分量をしっかり説明してください）。"
+    }
 }
