@@ -40,12 +40,16 @@ class LiveVoiceEngine(private val context: Context) : RecognitionListener {
     private var lastSentAtMs = 0L
     private var lastTurnAtMs = 0L
     private var currentTurnId = ""
+    private var lastPartialText = ""
+    private var lastPartialAtMs = 0L
+    private var suppressNextResults = false
     private val recentTurns = ArrayDeque<String>()
 
     private val restart = Runnable { startListening() }
     private val guard = object : Runnable {
         override fun run() {
             if (!running) return
+            commitPartialIfStable()
             LocalClient.execute(context, "speech.status", JSONObject()) { result ->
                 val state = result.optJSONObject("payload")?.optString("state") ?: ""
                 if (!running) return@execute
@@ -121,8 +125,8 @@ class LiveVoiceEngine(private val context: Context) : RecognitionListener {
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
             if (Build.VERSION.SDK_INT >= 34) {
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2000L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 5000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 20000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 30000L)
             }
         }
         muteBeeps()
@@ -156,6 +160,12 @@ class LiveVoiceEngine(private val context: Context) : RecognitionListener {
         listening = false
         lastCallbackMs = System.currentTimeMillis()
         unmuteBeeps()
+        if (suppressNextResults) {
+            suppressNextResults = false
+            lastPartialText = ""
+            if (running) main.postDelayed(restart, 0L)
+            return
+        }
         val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
         lastFramePath = pendingFramePath
         pendingFramePath = null
@@ -176,9 +186,31 @@ class LiveVoiceEngine(private val context: Context) : RecognitionListener {
         if (running && !fatal) main.postDelayed(restart, 300L)
     }
 
-    override fun onReadyForSpeech(params: Bundle?) { lastCallbackMs = System.currentTimeMillis() }
+    override fun onReadyForSpeech(params: Bundle?) { lastCallbackMs = System.currentTimeMillis(); lastPartialText = ""; lastPartialAtMs = 0L }
     override fun onEndOfSpeech() { muteBeeps() }
-    override fun onPartialResults(partialResults: Bundle) {}
+    override fun onPartialResults(partialResults: Bundle) {
+        val text = partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+        if (text.isNotBlank() && text != lastPartialText) {
+            lastPartialText = text
+            lastPartialAtMs = System.currentTimeMillis()
+        }
+    }
+
+    // Self-endpointing, same as the conversation screen: the service is
+    // asked to tolerate very long silences; this engine commits an
+    // utterance itself once the partial text is stable for a few seconds.
+    private fun commitPartialIfStable() {
+        if (!running || !listening || echoGuarded || suspended) return
+        val text = lastPartialText.trim()
+        if (text.isEmpty()) return
+        if (System.currentTimeMillis() - lastPartialAtMs < 2_500L) return
+        lastPartialText = ""
+        suppressNextResults = true
+        sendTranscript(text)
+        try { recognizer?.cancel() } catch (e: Exception) { }
+        listening = false
+        main.postDelayed(restart, 0L)
+    }
     override fun onRmsChanged(rmsdB: Float) {}
     override fun onBufferReceived(buffer: ByteArray?) {}
     override fun onEvent(eventType: Int, params: Bundle?) {}

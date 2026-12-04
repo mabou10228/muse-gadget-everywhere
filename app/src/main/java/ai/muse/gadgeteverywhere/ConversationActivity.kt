@@ -109,6 +109,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     private val ttsGuard = object : Runnable {
         override fun run() {
             if (!conversationOn) return
+            commitPartialIfStable()
             LocalClient.execute(this@ConversationActivity, "speech.status", JSONObject()) { result ->
                 val state = result.optJSONObject("payload")?.optString("state") ?: ""
                 if (!conversationOn) return@execute
@@ -129,6 +130,13 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     }
     private val restartHandler = Handler(Looper.getMainLooper())
     private var pendingFramePath: String? = null
+    // Self-endpointing: the recogniser service is asked to tolerate very
+    // long silences (so thinking pauses never cut a session), and this
+    // screen decides itself when an utterance is finished - when the
+    // partial text has been stable for a few seconds.
+    private var lastPartialText = ""
+    private var lastPartialAtMs = 0L
+    private var suppressNextResults = false
     private var lastFramePath: String? = null
     // Barge-in: while Muse speaks, a lightweight AudioRecord monitor
     // watches the microphone level. A clearly louder-than-playback voice
@@ -329,8 +337,8 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
                 .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
                 .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2000L)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 5000L))
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 20000L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 30000L))
             listening = true
             status.setText(R.string.voice_recording)
         } catch (_: Exception) { status.setText(R.string.voice_unavailable) }
@@ -391,6 +399,12 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         listening = false
         lastCallbackMs = System.currentTimeMillis()
         unmuteBeeps()
+        if (suppressNextResults) {
+            suppressNextResults = false
+            lastPartialText = ""
+            if (conversationOn) scheduleRestart(0L)
+            return
+        }
         val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
         lastFramePath = pendingFramePath
         pendingFramePath = null
@@ -408,7 +422,25 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         if (text.isNotBlank()) {
             transcript.setTextColor(getColor(R.color.ink_dim))
             transcript.text = text
+            if (text != lastPartialText) {
+                lastPartialText = text
+                lastPartialAtMs = System.currentTimeMillis()
+            }
         }
+    }
+
+    private fun commitPartialIfStable() {
+        if (!conversationOn || !listening || echoGuarded) return
+        val text = lastPartialText.trim()
+        if (text.isEmpty()) return
+        if (System.currentTimeMillis() - lastPartialAtMs < 2_500L) return
+        lastPartialText = ""
+        suppressNextResults = true
+        transcript.setTextColor(getColor(R.color.ink))
+        sendTranscript(text)
+        try { recognizer?.cancel() } catch (e: Exception) { }
+        listening = false
+        scheduleRestart(0L)
     }
     override fun onError(error: Int) {
         listening = false
@@ -421,7 +453,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || error == SpeechRecognizer.ERROR_CLIENT) stopConversation()
         else scheduleRestart(300L)
     }
-    override fun onReadyForSpeech(params: Bundle?) { lastCallbackMs = System.currentTimeMillis() }
+    override fun onReadyForSpeech(params: Bundle?) { lastCallbackMs = System.currentTimeMillis(); lastPartialText = ""; lastPartialAtMs = 0L }
     override fun onBeginningOfSpeech() {
         unmuteBeeps()
         lastCallbackMs = System.currentTimeMillis()

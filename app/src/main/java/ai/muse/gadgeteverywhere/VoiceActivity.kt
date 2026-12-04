@@ -148,8 +148,8 @@ class VoiceActivity : Activity(), RecognitionListener {
                 // short silence. Recognisers may ignore these extras; the
                 // loop restart covers the ones that do.
                 .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2000L)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 5000L))
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 20000L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 30000L))
             listening = true
             status.setText(R.string.voice_recording)
         } catch (_: Exception) { status.setText(R.string.voice_unavailable) }
@@ -167,6 +167,12 @@ class VoiceActivity : Activity(), RecognitionListener {
     override fun onResults(results: Bundle) {
         listening = false
         unmuteBeeps()
+        if (suppressNextResults) {
+            suppressNextResults = false
+            lastPartialText = ""
+            scheduleRestart()
+            return
+        }
         transcript.setText(results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty())
         // Pair the text with the frame captured when this utterance began.
         lastFramePath = pendingFramePath
@@ -177,7 +183,36 @@ class VoiceActivity : Activity(), RecognitionListener {
         if (loopEnabled) sendTranscript(auto = true)
         scheduleRestart()
     }
-    override fun onPartialResults(results: Bundle) { transcript.setText(results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()) }
+    override fun onPartialResults(results: Bundle) {
+        val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+        transcript.setText(text)
+        if (text.isNotBlank() && text != lastPartialText) {
+            lastPartialText = text
+            lastPartialAtMs = System.currentTimeMillis()
+            restartHandler.removeCallbacks(partialCheck)
+            restartHandler.postDelayed(partialCheck, 2_600L)
+        }
+    }
+
+    // Self-endpointing, same contract as the conversation screen: the
+    // service tolerates long silences; a stable partial is committed by
+    // the app itself so thinking pauses never cut the session.
+    private var lastPartialText = ""
+    private var lastPartialAtMs = 0L
+    private var suppressNextResults = false
+    private val partialCheck = Runnable {
+        if (!loopEnabled || !listening || isDestroyed) return@Runnable
+        val text = lastPartialText.trim()
+        if (text.isEmpty()) return@Runnable
+        if (System.currentTimeMillis() - lastPartialAtMs < 2_500L) return@Runnable
+        lastPartialText = ""
+        suppressNextResults = true
+        transcript.setText(text)
+        sendTranscript(auto = true)
+        try { recognizer?.cancel() } catch (e: Exception) { }
+        listening = false
+        scheduleRestart(0L)
+    }
     override fun onError(error: Int) {
         listening = false
         unmuteBeeps()
