@@ -101,6 +101,15 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
             main.postDelayed(this, 15_000L)
         }
     }
+    // Scene memo sampler: every few seconds, check whether the view has
+    // changed; SceneMemo runs its on-device analysis only on real change.
+    private val sceneSampler = object : Runnable {
+        override fun run() {
+            if (!conversationOn) return
+            try { SceneMemo.maybeUpdate(applicationContext, PreCaptureBuffer.latestFrameBitmap()) } catch (e: Exception) { }
+            main.postDelayed(this, 4_000L)
+        }
+    }
     // Echo guard: while Muse is speaking (TTS), the microphone would pick
     // the reply up as new input. Poll speech.status; cancel recognition
     // while TTS is active and resume when it goes idle.
@@ -264,12 +273,15 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         main.post(ttsGuard)
         main.removeCallbacks(watchdog)
         main.postDelayed(watchdog, 15_000L)
+        main.removeCallbacks(sceneSampler)
+        main.post(sceneSampler)
         startListening()
     }
     private fun stopConversation() {
         conversationOn = false
         main.removeCallbacks(ttsGuard)
         main.removeCallbacks(watchdog)
+        main.removeCallbacks(sceneSampler)
         stopBargeMonitor()
         echoGuarded = false
         restartHandler.removeCallbacksAndMessages(null)
@@ -405,7 +417,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
                 .put("history", history)
                 .put("session_window", HISTORY_WINDOW)
                 .put("turn_id", currentTurnId).put("continuation", continuation)
-                .apply { if (wantsImage) lastFramePath?.let { put("image_path", it) } })
+                .apply { if (wantsImage) lastFramePath?.let { put("image_path", it) }; SceneMemo.current()?.let { put("scene", it) } })
             .put("notify", true).put("ttl_s", 300)) { }
         status.text = if (wantsImage) "ミューズに送信しました（画像つき）: $text" else "ミューズに送信しました: $text"
         // Thinking cue: if no reply has started within a moment, the

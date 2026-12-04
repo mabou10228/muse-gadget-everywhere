@@ -2,6 +2,7 @@ package ai.muse.gadgeteverywhere
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -51,6 +52,19 @@ object PreCaptureBuffer {
 
     /** The latest buffered frame as a JPEG byte array, or null if none yet. */
     fun captureCurrentFrameAsJpeg(): ByteArray? = synchronized(lock) { latestJpeg?.copyOf() }
+
+    /** Decode the latest buffered frame, downscaled. For on-device scene
+     *  analysis only; never written to storage. */
+    fun latestFrameBitmap(maxDim: Int = 320): Bitmap? {
+        val jpeg = captureCurrentFrameAsJpeg() ?: return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
+        if (bounds.outWidth <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        return BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts)
+    }
 
     fun isFresh(nowMs: Long = System.currentTimeMillis()): Boolean =
         latestJpeg != null && nowMs - updatedAtMs in 0..FRESH_MS
