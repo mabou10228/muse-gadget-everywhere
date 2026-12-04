@@ -6,6 +6,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -14,13 +16,27 @@ import android.widget.EditText
 import android.widget.TextView
 import org.json.JSONObject
 
-/** User-initiated speech input, with explicit local processing and send actions. */
+/**
+ * User-initiated speech input, with explicit local processing and send actions.
+ * With the loop option on, recognition restarts after each result or
+ * transient error until the user presses Stop. At the beginning of each
+ * utterance the latest pre-captured camera frame is snapshotted, so the
+ * recognised text can be sent together with the view from that moment.
+ * Recognition uses the standard RecognizerIntent throughout: this file
+ * sets no microphone source of its own (there is no AudioRecord /
+ * MediaRecorder here), so XR headsets use the platform default input.
+ */
 class VoiceActivity : Activity(), RecognitionListener {
     private var recognizer: SpeechRecognizer? = null
     private lateinit var transcript: EditText
     private lateinit var status: TextView
     private lateinit var offline: CheckBox
+    private lateinit var loop: CheckBox
     private var listening = false
+    private var loopEnabled = false
+    private val restartHandler = Handler(Looper.getMainLooper())
+    private var pendingFramePath: String? = null
+    private var lastFramePath: String? = null
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -35,6 +51,12 @@ class VoiceActivity : Activity(), RecognitionListener {
             isEnabled = localAvailable
         }
         content.addView(offline)
+        loop = CheckBox(this).apply {
+            text = "Keep listening (loop)"
+            setTextColor(getColor(R.color.ink))
+            isChecked = false
+        }
+        content.addView(loop)
         status = Ui.bodyText(this).apply { text = getString(if (localAvailable) R.string.voice_local_ready else R.string.voice_engine_online) }
         content.addView(status)
         transcript = EditText(this).apply {
@@ -43,13 +65,13 @@ class VoiceActivity : Activity(), RecognitionListener {
             setHintTextColor(getColor(R.color.ink_dim))
         }
         content.addView(transcript)
-        content.addView(Ui.primaryButton(this, getString(R.string.voice_listen)).apply { setOnClickListener { startListening() } })
-        content.addView(Ui.secondaryButton(this, getString(R.string.voice_stop)).apply { setOnClickListener { recognizer?.stopListening() } })
+        content.addView(Ui.primaryButton(this, getString(R.string.voice_listen)).apply { setOnClickListener { loopEnabled = loop.isChecked; startListening() } })
+        content.addView(Ui.secondaryButton(this, getString(R.string.voice_stop)).apply { setOnClickListener { loopEnabled = false; restartHandler.removeCallbacksAndMessages(null); recognizer?.stopListening() } })
         content.addView(Ui.primaryButton(this, getString(R.string.voice_send)).apply {
             setOnClickListener {
                 val text = transcript.text.toString().trim()
                 if (text.isNotEmpty()) LocalClient.execute(this@VoiceActivity, "events.emit", JSONObject()
-                    .put("type", "voice.text").put("data", JSONObject().put("text", text))
+                    .put("type", "voice.text").put("data", JSONObject().put("text", text).apply { lastFramePath?.let { put("image_path", it) } })
                     .put("notify", true).put("ttl_s", 300)) { status.text = it.toString(2) }
             }
         })
@@ -90,19 +112,47 @@ class VoiceActivity : Activity(), RecognitionListener {
         if (code == 1 && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startListening()
         else status.setText(R.string.voice_permission)
     }
+    private fun scheduleRestart(delayMs: Long = 500L) {
+        if (!loopEnabled || isDestroyed) return
+        restartHandler.removeCallbacksAndMessages(null)
+        restartHandler.postDelayed({ if (loopEnabled && !listening && !isDestroyed) startListening() }, delayMs)
+    }
     override fun onResults(results: Bundle) {
         listening = false
         transcript.setText(results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty())
+        // Pair the text with the frame captured when this utterance began.
+        lastFramePath = pendingFramePath
+        pendingFramePath = null
         status.setText(R.string.voice_review)
+        if (lastFramePath != null) status.text = "${getString(R.string.voice_review)} + frame: $lastFramePath"
+        scheduleRestart()
     }
     override fun onPartialResults(results: Bundle) { transcript.setText(results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()) }
-    override fun onError(error: Int) { listening = false; status.text = getString(R.string.voice_error, error) }
+    override fun onError(error: Int) {
+        listening = false
+        status.text = getString(R.string.voice_error, error)
+        // Permission and client errors do not heal by retrying; transient
+        // errors (timeout, no match, network, busy) restart the loop.
+        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || error == SpeechRecognizer.ERROR_CLIENT) loopEnabled = false
+        else scheduleRestart(800L)
+    }
     override fun onReadyForSpeech(params: Bundle?) {}
-    override fun onBeginningOfSpeech() {}
+    override fun onBeginningOfSpeech() {
+        // The moment speech starts: snapshot the latest pre-captured frame
+        // (no shutter, no session restart) so it pairs with this utterance.
+        pendingFramePath = null
+        if (PreCaptureBuffer.isFresh()) {
+            pendingFramePath = PreCaptureBuffer.writeSnapshotToWorkspace(this)
+            if (pendingFramePath != null) {
+                PreCaptureBuffer.writeSnapshotToCache(this)
+                DeviceBridge.current?.emit("camera.captured", JSONObject().put("path", pendingFramePath).put("precapture", true).put("trigger", "speech"))
+            }
+        }
+    }
     override fun onRmsChanged(rms: Float) {}
     override fun onBufferReceived(buffer: ByteArray?) {}
     override fun onEndOfSpeech() {}
     override fun onEvent(type: Int, params: Bundle?) {}
-    override fun onStop() { recognizer?.cancel(); listening = false; super.onStop() }
-    override fun onDestroy() { recognizer?.destroy(); super.onDestroy() }
+    override fun onStop() { loopEnabled = false; restartHandler.removeCallbacksAndMessages(null); recognizer?.cancel(); listening = false; super.onStop() }
+    override fun onDestroy() { loopEnabled = false; restartHandler.removeCallbacksAndMessages(null); recognizer?.destroy(); super.onDestroy() }
 }
