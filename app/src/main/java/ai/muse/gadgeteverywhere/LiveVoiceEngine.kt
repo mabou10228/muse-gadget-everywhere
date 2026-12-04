@@ -67,7 +67,7 @@ class LiveVoiceEngine(private val context: Context) : RecognitionListener {
                     startListening()
                 }
             }
-            main.postDelayed(this, 1000L)
+            main.postDelayed(this, 500L)
         }
     }
     private val watchdog = object : Runnable {
@@ -279,27 +279,39 @@ class LiveVoiceEngine(private val context: Context) : RecognitionListener {
                 val minBuffer = AudioRecord.getMinBufferSize(rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT)
                 if (minBuffer <= 0) return@thread
                 record = try {
-                    AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT, minBuffer * 2)
+                    AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT, minBuffer * 2)
                 } catch (_: Exception) {
-                    AudioRecord(MediaRecorder.AudioSource.MIC, rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT, minBuffer * 2)
+                    try {
+                        AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT, minBuffer * 2)
+                    } catch (_: Exception) {
+                        AudioRecord(MediaRecorder.AudioSource.MIC, rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT, minBuffer * 2)
+                    }
                 }
                 if (record.state != AudioRecord.STATE_INITIALIZED) return@thread
                 record.startRecording()
                 val buffer = ShortArray(1024)
                 var loudStreak = 0
+                // Adaptive trigger, same as the conversation screen:
+                // playback leakage sets the baseline; a voice clearly
+                // above it for 2 consecutive frames interrupts.
+                var baseline = 0.0
                 while (bargeMonitorRunning && running && echoGuarded) {
                     val read = record.read(buffer, 0, buffer.size)
                     if (read <= 0) continue
                     var sum = 0.0
                     for (i in 0 until read) sum += buffer[i].toDouble() * buffer[i]
                     val rms = kotlin.math.sqrt(sum / read)
-                    if (rms > 6000.0) {
+                    val trigger = maxOf(2200.0, baseline * 2.0)
+                    if (rms > trigger) {
                         loudStreak++
-                        if (loudStreak >= 3) {
+                        if (loudStreak >= 2) {
                             main.post { if (echoGuarded) interruptMuse() }
                             break
                         }
-                    } else loudStreak = 0
+                    } else {
+                        loudStreak = 0
+                        baseline = if (baseline == 0.0) rms else baseline * 0.9 + rms * 0.1
+                    }
                 }
             } catch (_: Exception) {
             } finally {

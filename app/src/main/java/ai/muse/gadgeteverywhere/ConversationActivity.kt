@@ -126,7 +126,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
                     if (!listening) startListening()
                 }
             }
-            main.postDelayed(this, 1000L)
+            main.postDelayed(this, 500L)
         }
     }
     private val restartHandler = Handler(Looper.getMainLooper())
@@ -159,30 +159,48 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
                 val rate = 16000
                 val minBuffer = AudioRecord.getMinBufferSize(rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT)
                 if (minBuffer <= 0) return@thread
+                // VOICE_COMMUNICATION first: it enables the platform's
+                // echo cancellation, which suppresses Muse's own
+                // playback in the monitor so the user's voice stands out.
                 record = try {
-                    AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT, minBuffer * 2)
+                    AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT, minBuffer * 2)
                 } catch (_: Exception) {
-                    AudioRecord(MediaRecorder.AudioSource.MIC, rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT, minBuffer * 2)
+                    try {
+                        AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT, minBuffer * 2)
+                    } catch (_: Exception) {
+                        AudioRecord(MediaRecorder.AudioSource.MIC, rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT, minBuffer * 2)
+                    }
                 }
                 if (record.state != AudioRecord.STATE_INITIALIZED) { record.release(); return@thread }
                 bargeRecord = record
                 record.startRecording()
                 val buffer = ShortArray(1024)
                 var loudReads = 0
+                // Adaptive trigger: the playback leaking into the mic
+                // sets a baseline; a voice clearly above that baseline
+                // (and above an absolute floor) for 2 consecutive frames
+                // (~130 ms) interrupts. A fixed threshold either never
+                // fired at low playback volume or fired on the playback
+                // itself at high volume.
+                var baseline = 0.0
                 while (bargeMonitorRunning) {
                     val read = record.read(buffer, 0, buffer.size)
                     if (read <= 0) continue
                     var sum = 0.0
                     for (i in 0 until read) sum += buffer[i].toDouble() * buffer[i]
                     val rms = kotlin.math.sqrt(sum / read)
-                    if (rms > BARGE_RMS_THRESHOLD) {
+                    val trigger = maxOf(BARGE_RMS_FLOOR, baseline * 2.0)
+                    if (rms > trigger) {
                         loudReads++
                         if (loudReads >= BARGE_CONSECUTIVE_READS) {
                             bargeMonitorRunning = false
                             main.post { interruptMuse() }
                             break
                         }
-                    } else loudReads = 0
+                    } else {
+                        loudReads = 0
+                        baseline = if (baseline == 0.0) rms else baseline * 0.9 + rms * 0.1
+                    }
                 }
             } catch (_: Exception) { /* monitor is best-effort; manual interrupt remains */ }
             finally {
@@ -538,8 +556,8 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         // voice over the speaker playback, and how many consecutive
         // 1024-sample reads (~64 ms each) it must persist. Field tuning
         // may adjust these after real-device tests.
-        private const val BARGE_RMS_THRESHOLD = 6000.0
-        private const val BARGE_CONSECUTIVE_READS = 3
+        private const val BARGE_RMS_FLOOR = 2200.0
+        private const val BARGE_CONSECUTIVE_READS = 2
         // Standing instruction attached to every voice.text sent from
         // this screen, so replies suit live spoken conversation.
         private const val LIVE_VOICE_INSTRUCTION = "※Live音声対話モード：あなたはユーザーの優秀な秘書・アシスタントとして、丁寧で落ち着いた敬語で応答してください。音声で聞き取りやすいようマークダウン記号や箇条書きは使わず、原則として2〜3文以内で簡潔に要点を答えてください（ただしユーザーから詳細な説明や長い解説を求められた場合のみ、必要な分量をしっかり説明してください）。"
