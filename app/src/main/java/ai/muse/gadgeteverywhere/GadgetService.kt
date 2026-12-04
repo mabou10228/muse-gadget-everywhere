@@ -109,7 +109,13 @@ class GadgetService : Service() {
         try {
             val note = buildNotification()
             if (Build.VERSION.SDK_INT >= 29) {
-                val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                // The microphone type is included only while RECORD_AUDIO
+                // is granted: it is what lets a conversation started in the
+                // foreground keep its microphone in the background.
+                val microphone = if (Build.VERSION.SDK_INT >= 30 &&
+                    checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED)
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
+                val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or microphone or
                     if (playing.isEmpty()) 0 else ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
                 startForeground(NOTIFICATION_ID, note, type)
             } else startForeground(NOTIFICATION_ID, note)

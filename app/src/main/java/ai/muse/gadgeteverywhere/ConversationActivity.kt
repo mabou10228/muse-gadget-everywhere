@@ -79,6 +79,28 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     private var recognizer: SpeechRecognizer? = null
     private var listening = false
     private var conversationOn = false
+    @Volatile private var backgrounded = false
+    @Volatile private var lastCallbackMs = 0L
+    // Watchdog: while a conversation is on, quietly revive the listening
+    // loop if it stopped without scheduling a restart (recogniser death,
+    // transient network loss), or if it has produced no callback for a
+    // long stretch while supposedly listening.
+    private val watchdog = object : Runnable {
+        override fun run() {
+            if (!conversationOn) return
+            val now = System.currentTimeMillis()
+            if (!echoGuarded) {
+                if (!listening) {
+                    startListening()
+                } else if (lastCallbackMs > 0 && now - lastCallbackMs > 90_000L) {
+                    recognizer?.cancel()
+                    listening = false
+                    startListening()
+                }
+            }
+            main.postDelayed(this, 15_000L)
+        }
+    }
     // Echo guard: while Muse is speaking (TTS), the microphone would pick
     // the reply up as new input. Poll speech.status; cancel recognition
     // while TTS is active and resume when it goes idle.
@@ -207,11 +229,14 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         if (camera == null) openCamera()
         main.removeCallbacks(ttsGuard)
         main.post(ttsGuard)
+        main.removeCallbacks(watchdog)
+        main.postDelayed(watchdog, 15_000L)
         startListening()
     }
     private fun stopConversation() {
         conversationOn = false
         main.removeCallbacks(ttsGuard)
+        main.removeCallbacks(watchdog)
         stopBargeMonitor()
         echoGuarded = false
         restartHandler.removeCallbacksAndMessages(null)
@@ -301,6 +326,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     }
     private var lastSentText = ""
     private var lastSentAtMs = 0L
+    private val recentTurns = ArrayDeque<String>()
     private fun sendTranscript(text: String) {
         // Dedup: identical text within 15 s is a re-emitted result or a
         // repeat send, not a new utterance (observed in the field as
@@ -309,15 +335,28 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         if (text == lastSentText && now - lastSentAtMs < 15_000L) return
         lastSentText = text
         lastSentAtMs = now
+        // Smart vision: attach the paired frame only when the utterance
+        // actually refers to something visual; plain conversation stays
+        // text-only so replies come back faster.
+        val wantsImage = VISUAL_KEYWORDS.any { text.contains(it) }
+        // Sliding window: carry the recent user turns (up to 8) with each
+        // send so the receiving side can bound the live context.
+        val history = org.json.JSONArray()
+        recentTurns.forEach { history.put(it) }
+        recentTurns.addLast(text)
+        while (recentTurns.size > HISTORY_WINDOW) recentTurns.removeFirst()
         LocalClient.execute(this, "events.emit", JSONObject()
             .put("type", "voice.text").put("data", JSONObject().put("text", text)
                 .put("context", LIVE_VOICE_INSTRUCTION)
-                .apply { lastFramePath?.let { put("image_path", it) } })
+                .put("history", history)
+                .put("session_window", HISTORY_WINDOW)
+                .apply { if (wantsImage) lastFramePath?.let { put("image_path", it) } })
             .put("notify", true).put("ttl_s", 300)) { }
-        status.text = "Sent to Muse: $text"
+        status.text = if (wantsImage) "Sent to Muse (with image): $text" else "Sent to Muse: $text"
     }
     override fun onResults(results: Bundle) {
         listening = false
+        lastCallbackMs = System.currentTimeMillis()
         unmuteBeeps()
         val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
         lastFramePath = pendingFramePath
@@ -340,6 +379,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     }
     override fun onError(error: Int) {
         listening = false
+        lastCallbackMs = System.currentTimeMillis()
         unmuteBeeps()
         // A client error caused by the echo guard's own cancel is not a
         // failure: the guard restarts listening when TTS goes idle.
@@ -348,11 +388,14 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || error == SpeechRecognizer.ERROR_CLIENT) stopConversation()
         else scheduleRestart(800L)
     }
-    override fun onReadyForSpeech(params: Bundle?) {}
+    override fun onReadyForSpeech(params: Bundle?) { lastCallbackMs = System.currentTimeMillis() }
     override fun onBeginningOfSpeech() {
         unmuteBeeps()
+        lastCallbackMs = System.currentTimeMillis()
         pendingFramePath = null
-        if (PreCaptureBuffer.isFresh()) {
+        // While backgrounded the preview is stopped and the buffered frame
+        // no longer shows what the user sees: fall back to voice only.
+        if (!backgrounded && PreCaptureBuffer.isFresh()) {
             pendingFramePath = PreCaptureBuffer.writeSnapshotToWorkspace(this)
             if (pendingFramePath != null) {
                 PreCaptureBuffer.writeSnapshotToCache(this)
@@ -384,14 +427,24 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         // happened while this screen stayed in front.
         if (!conversationOn) startConversation()
     }
+    override fun onStart() {
+        super.onStart()
+        backgrounded = false
+    }
     override fun onStop() {
-        stopConversation()
+        // Background continuation: the camera and preview stop with the
+        // screen, but an ongoing conversation keeps its voice loop, echo
+        // guard and watchdog running (the gadget foreground service keeps
+        // the process alive). Speech snapshots are skipped while
+        // backgrounded, so sends fall back to voice only.
+        backgrounded = true
         active = false
         main.removeCallbacks(preCaptureLoop)
         closeCamera()
+        if (!conversationOn) stopConversation()
         super.onStop()
     }
-    override fun onDestroy() { recognizer?.destroy(); thread.quitSafely(); super.onDestroy() }
+    override fun onDestroy() { stopConversation(); recognizer?.destroy(); thread.quitSafely(); super.onDestroy() }
     override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) { openCamera() }
     override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {}
     override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {}
@@ -407,5 +460,12 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         // Standing instruction attached to every voice.text sent from
         // this screen, so replies suit live spoken conversation.
         private const val LIVE_VOICE_INSTRUCTION = "※Live音声対話モード：あなたはユーザーの優秀な秘書・アシスタントとして、丁寧で落ち着いた敬語で応答してください。音声で聞き取りやすいようマークダウン記号や箇条書きは使わず、原則として2〜3文以内で簡潔に要点を答えてください（ただしユーザーから詳細な説明や長い解説を求められた場合のみ、必要な分量をしっかり説明してください）。"
+        // Smart vision keywords: an utterance containing any of these is
+        // treated as referring to something visual and gets the paired
+        // pre-captured frame attached; everything else is text only.
+        private val VISUAL_KEYWORDS = listOf("これ", "それ", "あれ", "見て", "目の前", "画面", "読んで", "書いて", "何", "どこ", "どう")
+        // Sliding window size for the recent-turns history attached to
+        // each voice.text send.
+        private const val HISTORY_WINDOW = 8
     }
 }
