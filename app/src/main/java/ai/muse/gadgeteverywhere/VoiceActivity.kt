@@ -159,7 +159,7 @@ class VoiceActivity : Activity(), RecognitionListener {
         if (code == 1 && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startListening()
         else status.setText(R.string.voice_permission)
     }
-    private fun scheduleRestart(delayMs: Long = 500L) {
+    private fun scheduleRestart(delayMs: Long = 0L) {
         if (!loopEnabled || isDestroyed) return
         restartHandler.removeCallbacksAndMessages(null)
         restartHandler.postDelayed({ if (loopEnabled && !listening && !isDestroyed) startListening() }, delayMs)
@@ -185,7 +185,7 @@ class VoiceActivity : Activity(), RecognitionListener {
         // Permission and client errors do not heal by retrying; transient
         // errors (timeout, no match, network, busy) restart the loop.
         if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || error == SpeechRecognizer.ERROR_CLIENT) loopEnabled = false
-        else scheduleRestart(800L)
+        else scheduleRestart(300L)
     }
     override fun onReadyForSpeech(params: Bundle?) {}
     override fun onBeginningOfSpeech() {

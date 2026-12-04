@@ -38,6 +38,8 @@ class LiveVoiceEngine(private val context: Context) : RecognitionListener {
     private var lastFramePath: String? = null
     private var lastSentText: String? = null
     private var lastSentAtMs = 0L
+    private var lastTurnAtMs = 0L
+    private var currentTurnId = ""
     private val recentTurns = ArrayDeque<String>()
 
     private val restart = Runnable { startListening() }
@@ -158,7 +160,7 @@ class LiveVoiceEngine(private val context: Context) : RecognitionListener {
         lastFramePath = pendingFramePath
         pendingFramePath = null
         if (text.isNotEmpty()) sendTranscript(text)
-        if (running) main.postDelayed(restart, 400L)
+        if (running) main.postDelayed(restart, 0L)
     }
 
     override fun onError(error: Int) {
@@ -171,7 +173,7 @@ class LiveVoiceEngine(private val context: Context) : RecognitionListener {
         }
         val fatal = error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
             error == SpeechRecognizer.ERROR_CLIENT
-        if (running && !fatal) main.postDelayed(restart, 800L)
+        if (running && !fatal) main.postDelayed(restart, 300L)
     }
 
     override fun onReadyForSpeech(params: Bundle?) { lastCallbackMs = System.currentTimeMillis() }
@@ -186,6 +188,10 @@ class LiveVoiceEngine(private val context: Context) : RecognitionListener {
         if (text == lastSentText && now - lastSentAtMs < 15_000L) return
         lastSentText = text
         lastSentAtMs = now
+        // Turn coalescing, same contract as the conversation screen.
+        val continuation = lastTurnAtMs > 0L && now - lastTurnAtMs < 2_500L
+        if (!continuation) currentTurnId = java.util.UUID.randomUUID().toString()
+        lastTurnAtMs = now
         val wantsImage = VISUAL_KEYWORDS.any { text.contains(it) }
         val history = org.json.JSONArray()
         recentTurns.forEach { history.put(it) }
@@ -196,6 +202,7 @@ class LiveVoiceEngine(private val context: Context) : RecognitionListener {
                 .put("context", LIVE_VOICE_INSTRUCTION)
                 .put("history", history)
                 .put("session_window", HISTORY_WINDOW)
+                .put("turn_id", currentTurnId).put("continuation", continuation)
                 .apply { if (wantsImage) lastFramePath?.let { put("image_path", it) } })
             .put("notify", true).put("ttl_s", 300)) { }
         // Thinking cue, same as the conversation screen: after a short

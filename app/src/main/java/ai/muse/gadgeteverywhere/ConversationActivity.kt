@@ -334,13 +334,15 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
             status.setText(R.string.voice_recording)
         } catch (_: Exception) { status.setText(R.string.voice_unavailable) }
     }
-    private fun scheduleRestart(delayMs: Long = 500L) {
+    private fun scheduleRestart(delayMs: Long = 0L) {
         if (!conversationOn || isDestroyed) return
         restartHandler.removeCallbacksAndMessages(null)
         restartHandler.postDelayed({ if (conversationOn && !listening && !isDestroyed) startListening() }, delayMs)
     }
     private var lastSentText = ""
     private var lastSentAtMs = 0L
+    private var lastTurnAtMs = 0L
+    private var currentTurnId = ""
     private val recentTurns = ArrayDeque<String>()
     private fun sendTranscript(text: String) {
         // Dedup: identical text within 15 s is a re-emitted result or a
@@ -350,6 +352,14 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         if (text == lastSentText && now - lastSentAtMs < 15_000L) return
         lastSentText = text
         lastSentAtMs = now
+        // Turn coalescing: a send within 2.5 s of the previous one is a
+        // continuation of the same turn (the recogniser's restart gap
+        // can split one utterance into fragments); it carries the same
+        // turn_id and continuation=true so the receiver can merge them
+        // instead of treating each fragment as a separate message.
+        val continuation = lastTurnAtMs > 0L && now - lastTurnAtMs < 2_500L
+        if (!continuation) currentTurnId = java.util.UUID.randomUUID().toString()
+        lastTurnAtMs = now
         // Smart vision: attach the paired frame only when the utterance
         // actually refers to something visual; plain conversation stays
         // text-only so replies come back faster.
@@ -365,6 +375,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
                 .put("context", LIVE_VOICE_INSTRUCTION)
                 .put("history", history)
                 .put("session_window", HISTORY_WINDOW)
+                .put("turn_id", currentTurnId).put("continuation", continuation)
                 .apply { if (wantsImage) lastFramePath?.let { put("image_path", it) } })
             .put("notify", true).put("ttl_s", 300)) { }
         status.text = if (wantsImage) "Claudeに送信しました（画像つき）: $text" else "Claudeに送信しました: $text"
@@ -407,7 +418,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         if (guardCancelling && error == SpeechRecognizer.ERROR_CLIENT) { guardCancelling = false; return }
         status.text = getString(R.string.voice_error, error)
         if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || error == SpeechRecognizer.ERROR_CLIENT) stopConversation()
-        else scheduleRestart(800L)
+        else scheduleRestart(300L)
     }
     override fun onReadyForSpeech(params: Bundle?) { lastCallbackMs = System.currentTimeMillis() }
     override fun onBeginningOfSpeech() {
