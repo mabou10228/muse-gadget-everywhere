@@ -33,6 +33,7 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
     private var tts: TextToSpeech? = null
     @Volatile private var speechReady = false
     @Volatile private var speechState = "initializing"
+    fun isSpeechActive(): Boolean = speechState == "speaking" || speechState == "queued" || speechState == "synthesizing"
     @Volatile private var speechJob = ""
     // Edge TTS (online, ja-JP-NanamiNeural by default): synthesis runs on
     // a worker thread through the bundled Python runtime; the MP3 plays
