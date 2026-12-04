@@ -43,6 +43,7 @@ class LiveVoiceEngine(private val context: Context) : RecognitionListener {
     private var lastPartialText = ""
     private var lastPartialAtMs = 0L
     private var suppressNextResults = false
+    private val prosody = ProsodyMonitor()
     private val recentTurns = ArrayDeque<String>()
 
     private val restart = Runnable { startListening() }
@@ -56,6 +57,7 @@ class LiveVoiceEngine(private val context: Context) : RecognitionListener {
                 if ((state == "speaking" || state == "queued" || state == "synthesizing") && listening) {
                     echoGuarded = true
                     guardCancelling = true
+                    prosody.stop()
                     recognizer?.cancel()
                     listening = false
                     startBargeMonitor()
@@ -113,6 +115,7 @@ class LiveVoiceEngine(private val context: Context) : RecognitionListener {
 
     private fun startListening() {
         if (!running || suspended || echoGuarded || listening) return
+        prosody.reset(); prosody.start()
         if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
         if (!SpeechRecognizer.isRecognitionAvailable(context)) return
         main.removeCallbacks(restart)
@@ -203,7 +206,11 @@ class LiveVoiceEngine(private val context: Context) : RecognitionListener {
         if (!running || !listening || echoGuarded || suspended) return
         val text = lastPartialText.trim()
         if (text.isEmpty()) return
-        if (System.currentTimeMillis() - lastPartialAtMs < 2_500L) return
+        val stableMs = when (prosody.lastEnding) {
+            ProsodyMonitor.Ending.LEVEL, ProsodyMonitor.Ending.RISING -> 4_500L
+            else -> 2_500L
+        }
+        if (System.currentTimeMillis() - lastPartialAtMs < stableMs) return
         lastPartialText = ""
         suppressNextResults = true
         sendTranscript(text)

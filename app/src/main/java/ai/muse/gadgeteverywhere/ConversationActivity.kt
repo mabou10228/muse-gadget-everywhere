@@ -116,6 +116,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
                 if ((state == "speaking" || state == "queued" || state == "synthesizing") && listening) {
                     echoGuarded = true
                     guardCancelling = true
+                    prosody.stop()
                     recognizer?.cancel()
                     listening = false
                     startBargeMonitor()
@@ -137,6 +138,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     private var lastPartialText = ""
     private var lastPartialAtMs = 0L
     private var suppressNextResults = false
+    private val prosody = ProsodyMonitor()
     private var lastFramePath: String? = null
     // Barge-in: while Muse speaks, a lightweight AudioRecord monitor
     // watches the microphone level. A clearly louder-than-playback voice
@@ -323,6 +325,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
 
     private fun startListening() {
         if (listening || !conversationOn) return
+        prosody.reset(); prosody.start()
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2); return
         }
@@ -433,7 +436,14 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         if (!conversationOn || !listening || echoGuarded) return
         val text = lastPartialText.trim()
         if (text.isEmpty()) return
-        if (System.currentTimeMillis() - lastPartialAtMs < 2_500L) return
+        // Prosody: a falling final contour commits promptly; a level or
+        // rising tail (continuation / question contour) gets more
+        // patience before the app decides the utterance is over.
+        val stableMs = when (prosody.lastEnding) {
+            ProsodyMonitor.Ending.LEVEL, ProsodyMonitor.Ending.RISING -> 4_500L
+            else -> 2_500L
+        }
+        if (System.currentTimeMillis() - lastPartialAtMs < stableMs) return
         lastPartialText = ""
         suppressNextResults = true
         transcript.setTextColor(getColor(R.color.ink))
