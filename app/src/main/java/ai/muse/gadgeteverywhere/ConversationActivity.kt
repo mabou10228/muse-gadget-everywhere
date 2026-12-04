@@ -1,0 +1,278 @@
+package ai.muse.gadgeteverywhere
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.view.Surface
+import android.view.TextureView
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import org.json.JSONObject
+
+/**
+ * One screen for talking with Muse: the camera preview runs and feeds
+ * [PreCaptureBuffer] while the voice loop listens on the same screen, so
+ * the user no longer has to choose between seeing and speaking.
+ *
+ * Conversation mode is deliberately button-light: one Start/Stop button.
+ * While it is on, recognition restarts by itself after every result or
+ * transient error, each finished utterance is sent to Muse automatically
+ * (paired with the pre-captured frame from the moment speech began), and
+ * the recogniser's start/end beeps are muted in the windows where they
+ * would play. Long silence tolerances are requested so a thinking pause
+ * does not end the utterance; recognisers that ignore the extras are
+ * covered by the silent restart. Recognition uses the standard online
+ * recogniser (on-device-only recognition does not return results on
+ * XREAL AURA), and no microphone source is set by this file.
+ */
+@Suppress("DEPRECATION")
+class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, RecognitionListener {
+    private lateinit var preview: TextureView
+    private lateinit var status: TextView
+    private lateinit var transcript: TextView
+    private lateinit var toggle: Button
+    private val thread = HandlerThread("muse-conversation-camera")
+    private lateinit var worker: Handler
+    private val main = Handler(Looper.getMainLooper())
+    private var camera: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var surface: Surface? = null
+    private var opening = false
+    @Volatile private var active = false
+    @Volatile private var generation = 0
+    private var lastPreCaptureMs = 0L
+    private val preCaptureLoop = object : Runnable {
+        override fun run() {
+            if (!active) return
+            val now = System.currentTimeMillis()
+            if (camera != null && preview.isAvailable && now - lastPreCaptureMs >= 200L) {
+                lastPreCaptureMs = now
+                try {
+                    preview.getBitmap(PreCaptureBuffer.WIDTH, PreCaptureBuffer.HEIGHT)?.let { frame ->
+                        try { PreCaptureBuffer.store(frame) } finally { frame.recycle() }
+                    }
+                } catch (_: Exception) { /* preview not ready yet */ }
+            }
+            main.postDelayed(this, 200L)
+        }
+    }
+    private var recognizer: SpeechRecognizer? = null
+    private var listening = false
+    private var conversationOn = false
+    private val restartHandler = Handler(Looper.getMainLooper())
+    private var pendingFramePath: String? = null
+    private var lastFramePath: String? = null
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        thread.start()
+        worker = Handler(thread.looper)
+        val (scroll, content) = Ui.screenFrame(this)
+        content.addView(Ui.twoToneTitle(this, getString(R.string.conversation_title), "", 28f))
+        content.addView(Ui.bodyText(this).apply { text = getString(R.string.conversation_help) })
+        preview = TextureView(this).apply {
+            surfaceTextureListener = this@ConversationActivity
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (260 * resources.displayMetrics.density).toInt())
+        }
+        content.addView(preview)
+        status = Ui.bodyText(this)
+        content.addView(status)
+        transcript = Ui.bodyText(this, 18f)
+        content.addView(transcript)
+        toggle = Ui.primaryButton(this, getString(R.string.conversation_start)).apply {
+            setOnClickListener { if (conversationOn) stopConversation() else startConversation() }
+        }
+        content.addView(toggle)
+        setContentView(scroll)
+    }
+
+    private fun startConversation() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), 1); return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2); return
+        }
+        conversationOn = true
+        toggle.text = getString(R.string.conversation_stop)
+        if (camera == null) openCamera()
+        startListening()
+    }
+    private fun stopConversation() {
+        conversationOn = false
+        restartHandler.removeCallbacksAndMessages(null)
+        unmuteBeeps()
+        recognizer?.cancel()
+        listening = false
+        toggle.text = getString(R.string.conversation_start)
+        status.setText(R.string.conversation_title)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openCamera() {
+        if (!active || opening || camera != null || !preview.isAvailable) return
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) { status.setText(R.string.camera_permission); return }
+        val requestGeneration = ++generation
+        try {
+            val manager = getSystemService(CameraManager::class.java)
+            val id = manager.cameraIdList.firstOrNull { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_EXTERNAL }
+                ?: manager.cameraIdList.firstOrNull { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK }
+                ?: manager.cameraIdList.firstOrNull() ?: error("No camera")
+            val info = manager.getCameraCharacteristics(id)
+            val map = requireNotNull(info.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP))
+            val previewSize = map.getOutputSizes(SurfaceTexture::class.java).filter { it.width <= 1280 }.maxByOrNull { it.width * it.height }
+            previewSize?.let { preview.surfaceTexture?.setDefaultBufferSize(it.width, it.height) }
+            opening = true
+            manager.openCamera(id, object : CameraDevice.StateCallback() {
+                override fun onOpened(device: CameraDevice) {
+                    if (requestGeneration == generation) opening = false
+                    if (!active || requestGeneration != generation || !preview.isAvailable) { device.close(); return }
+                    camera = device
+                    surface = Surface(preview.surfaceTexture)
+                    device.createCaptureSession(listOf(requireNotNull(surface)), object : CameraCaptureSession.StateCallback() {
+                        override fun onConfigured(value: CameraCaptureSession) {
+                            if (!active || requestGeneration != generation || camera == null) { value.close(); return }
+                            session = value
+                            try {
+                                val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply { addTarget(requireNotNull(surface)) }
+                                value.setRepeatingRequest(request.build(), null, worker)
+                            } catch (_: Exception) { runOnUiThread { status.setText(R.string.camera_failed) } }
+                        }
+                        override fun onConfigureFailed(value: CameraCaptureSession) { runOnUiThread { status.setText(R.string.camera_failed) } }
+                    }, main)
+                }
+                override fun onDisconnected(device: CameraDevice) { device.close(); if (requestGeneration == generation) { camera = null; opening = false } }
+                override fun onError(device: CameraDevice, error: Int) { device.close(); if (requestGeneration == generation) { camera = null; opening = false; status.setText(R.string.camera_failed) } }
+            }, main)
+        } catch (_: Exception) { opening = false; status.setText(R.string.camera_failed) }
+    }
+    private fun closeCamera() {
+        generation++
+        session?.close(); session = null
+        camera?.close(); camera = null
+        surface?.release(); surface = null
+        opening = false
+    }
+
+    private val audioManager by lazy { getSystemService(AUDIO_SERVICE) as AudioManager }
+    private fun muteBeeps() { if (Build.VERSION.SDK_INT >= 23) audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0) }
+    private fun unmuteBeeps() { if (Build.VERSION.SDK_INT >= 23) audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0) }
+
+    private fun startListening() {
+        if (listening || !conversationOn) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2); return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) { status.setText(R.string.voice_unavailable); return }
+        try {
+            recognizer?.destroy()
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            recognizer?.setRecognitionListener(this)
+            muteBeeps()
+            recognizer?.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2000L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 6000L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 10000L))
+            listening = true
+            status.setText(R.string.voice_recording)
+        } catch (_: Exception) { status.setText(R.string.voice_unavailable) }
+    }
+    private fun scheduleRestart(delayMs: Long = 500L) {
+        if (!conversationOn || isDestroyed) return
+        restartHandler.removeCallbacksAndMessages(null)
+        restartHandler.postDelayed({ if (conversationOn && !listening && !isDestroyed) startListening() }, delayMs)
+    }
+    private fun sendTranscript(text: String) {
+        LocalClient.execute(this, "events.emit", JSONObject()
+            .put("type", "voice.text").put("data", JSONObject().put("text", text).apply { lastFramePath?.let { put("image_path", it) } })
+            .put("notify", true).put("ttl_s", 300)) { }
+        status.text = "Sent to Muse: $text"
+    }
+    override fun onResults(results: Bundle) {
+        listening = false
+        unmuteBeeps()
+        val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+        lastFramePath = pendingFramePath
+        pendingFramePath = null
+        if (text.isNotBlank()) {
+            transcript.text = text
+            if (conversationOn) sendTranscript(text)
+        }
+        scheduleRestart()
+    }
+    override fun onPartialResults(results: Bundle) {
+        val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+        if (text.isNotBlank()) transcript.text = text
+    }
+    override fun onError(error: Int) {
+        listening = false
+        unmuteBeeps()
+        status.text = getString(R.string.voice_error, error)
+        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || error == SpeechRecognizer.ERROR_CLIENT) stopConversation()
+        else scheduleRestart(800L)
+    }
+    override fun onReadyForSpeech(params: Bundle?) {}
+    override fun onBeginningOfSpeech() {
+        unmuteBeeps()
+        pendingFramePath = null
+        if (PreCaptureBuffer.isFresh()) {
+            pendingFramePath = PreCaptureBuffer.writeSnapshotToWorkspace(this)
+            if (pendingFramePath != null) {
+                PreCaptureBuffer.writeSnapshotToCache(this)
+                DeviceBridge.current?.emit("camera.captured", JSONObject().put("path", pendingFramePath).put("precapture", true).put("trigger", "speech"))
+            }
+        }
+    }
+    override fun onRmsChanged(rms: Float) {}
+    override fun onBufferReceived(buffer: ByteArray?) {}
+    override fun onEndOfSpeech() { muteBeeps() }
+    override fun onEvent(type: Int, params: Bundle?) {}
+
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(code, permissions, results)
+        if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            // startConversation re-checks both permissions and proceeds
+            // once everything it needs has been granted.
+            startConversation()
+        } else status.setText(if (code == 1) R.string.camera_permission else R.string.voice_permission)
+    }
+    override fun onResume() {
+        super.onResume()
+        active = true
+        openCamera()
+        main.removeCallbacks(preCaptureLoop)
+        main.post(preCaptureLoop)
+    }
+    override fun onStop() {
+        stopConversation()
+        active = false
+        main.removeCallbacks(preCaptureLoop)
+        closeCamera()
+        super.onStop()
+    }
+    override fun onDestroy() { recognizer?.destroy(); thread.quitSafely(); super.onDestroy() }
+    override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) { openCamera() }
+    override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {}
+    override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {}
+    override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean { closeCamera(); return true }
+}
