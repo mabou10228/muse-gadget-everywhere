@@ -90,7 +90,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
             if (!conversationOn) return
             val now = System.currentTimeMillis()
             if (!echoGuarded) {
-                if (useGate() && !gateActive) startGate()
+                if (useGate() && !gateActive && !sessionActive) startGate()
                 if (!listening) {
                     startListening()
                 } else if (lastCallbackMs > 0 && now - lastCallbackMs > 90_000L) {
@@ -119,16 +119,44 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     private val ttsGuard = object : Runnable {
         override fun run() {
             if (!conversationOn) return
-            // Pipe stall check: a session that never becomes ready means
-            // the service is not consuming the pipe - fall back.
-            if (sessionActive && !sessionReady && System.currentTimeMillis() - sessionStartMs > 3000L) pipeSessionFailed()
-            // A ready session that produces no result for a long time is
-            // stuck as well (e.g. the service ignored the EOF): fall back.
-            if (sessionActive && sessionReady && System.currentTimeMillis() - sessionStartMs > 20000L) pipeSessionFailed()
+            // A gate session that never becomes ready may be starved by
+            // the stopped monitor record holding the mic: switch the
+            // hand-off to a full release and retry once; after that,
+            // give up on the session and return to monitoring.
+            if (sessionActive && !sessionReady && System.currentTimeMillis() - sessionStartMs > 2500L) {
+                ignoreNextError = true
+                recognizer?.cancel()
+                sessionActive = false
+                listening = false
+                unmuteBeeps(); abandonFocus()
+                if (!useReleaseMode) {
+                    useReleaseMode = true
+                    stopGate()
+                    main.postDelayed({ if (conversationOn && !echoGuarded) startDirectSession() }, 350L)
+                } else {
+                    logSession("timeout_not_ready")
+                    resumeMonitor()
+                }
+            }
+            // A ready session with no callback for a long stretch is
+            // stuck: rescue whatever partial text exists and move on.
+            if (sessionActive && sessionReady && System.currentTimeMillis() - lastCallbackMs > 12000L) {
+                ignoreNextError = true
+                recognizer?.cancel()
+                val rescued = lastPartialText.isNotBlank()
+                logSession(if (rescued) "timeout_rescued" else "timeout", -1, rescued)
+                val partial = lastPartialText
+                endDirectSession()
+                if (rescued) sendTranscript(partial)
+            }
             LocalClient.execute(this@ConversationActivity, "speech.status", JSONObject()) { result ->
                 val state = result.optJSONObject("payload")?.optString("state") ?: ""
                 if (!conversationOn) return@execute
                 val speakingNow = state == "speaking" || state == "queued" || state == "synthesizing"
+                if (speakingNow) {
+                    val spoken = result.optJSONObject("payload")?.optString("text") ?: ""
+                    if (spoken.isNotBlank()) { lastSpokenText = spoken; lastSpokenAtMs = System.currentTimeMillis() }
+                }
                 if (speakingNow && !echoGuarded) engageGuard()
                 else if (!speakingNow && echoGuarded) { releaseGuard(); if (!useGate() && !listening) startListening() }
             }
@@ -145,9 +173,15 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         if (useGate()) {
             echoGuarded = true
             if (listening) { guardCancelling = true; recognizer?.cancel(); listening = false }
-            if (sessionActive) endGateSession()
+            if (sessionActive) { sessionActive = false; unmuteBeeps(); abandonFocus() }
+            // The monitor record may be stopped for a session: bring it
+            // back so PLAYBACK level monitoring has live audio.
+            if (monitorPaused) resumeMonitor()
             bargePeakRms = 0.0
             bargeTriggered = false
+            leakBaseline = 0.0
+            leakSamples = 0
+            leakSum = 0.0
             pipeState = PipeState.PLAYBACK
         } else if (listening) {
             echoGuarded = true
@@ -195,7 +229,12 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     // long silences (so thinking pauses never cut a session), and this
     // screen decides itself when an utterance is finished - when the
     // partial text has been stable for a few seconds.
-    private var lastPartialText = ""
+    @Volatile private var lastPartialText = ""
+    @Volatile private var leakBaseline = 0.0
+    @Volatile private var leakSamples = 0
+    @Volatile private var leakSum = 0.0
+    private var lastSpokenText = ""
+    private var lastSpokenAtMs = 0L
     private var lastPartialAtMs = 0L
     private var lastFramePath: String? = null
     // Barge-in: while Muse speaks, a lightweight AudioRecord monitor
@@ -371,7 +410,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         main.removeCallbacks(fastGuard)
         main.removeCallbacks(debugUi)
         stopGate()
-        endGateSession()
+        sessionActive = false
         abandonFocus()
         unregisterPlaybackLog()
         main.removeCallbacks(ttsGuard)
@@ -503,22 +542,26 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     private fun unmuteBeeps() = setBeepsMuted(false)
 
 
-    // ---- Voice gate (VAD + pre-roll + EXTRA_AUDIO_SOURCE) ----
+    // ---- Voice gate (VAD trigger + direct-mic sessions) ----
     // Silence must be silent: instead of looping the recogniser (whose
-    // session start/end earcons cannot be muted on this device and whose
-    // restarts clip utterance heads), a plain AudioRecord watches the
-    // mic level and keeps the last ~0.7 s in a ring buffer. Only when
-    // the user actually starts speaking is ONE recogniser session
-    // started, fed through a pipe that begins with the pre-roll, so the
-    // head of the utterance survives. If the recognition service
-    // rejects the audio-source pipe, the code falls back to the legacy
-    // direct-mic loop for the rest of the conversation.
+    // session start/end earcons cannot be muted on this device), a plain
+    // AudioRecord watches the mic level. Only when the user actually
+    // starts speaking is ONE direct-mic recogniser session started (the
+    // monitor record is stopped, not released, so monitoring resumes
+    // fast; if that ever contends with the recogniser, useReleaseMode
+    // switches hand-off to a full release). The earlier pipe-fed design
+    // (EXTRA_AUDIO_SOURCE) never produced final results on this device
+    // across two builds and was removed.
     private val gateSupported = android.os.Build.VERSION.SDK_INT >= 33
-    @Volatile private var pipeSupported = true
+    @Volatile private var gateBroken = false
     @Volatile private var gateActive = false
+    @Volatile private var gateGeneration = 0
+    @Volatile private var monitorPaused = false
+    @Volatile private var useReleaseMode = false
+    private var ignoreNextError = false
     private var micRecord: AudioRecord? = null
     private var micThread: Thread? = null
-    private enum class PipeState { MONITOR, SESSION, PLAYBACK }
+    private enum class PipeState { MONITOR, PLAYBACK }
     @Volatile private var pipeState = PipeState.MONITOR
     @Volatile private var liveRms = 0.0
     @Volatile private var livePeak = 0.0
@@ -530,15 +573,10 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     private val ring = ByteArray(22_400) // 0.7 s of 16 kHz PCM16 mono
     private var ringWrite = 0
     private var ringFilled = 0
-    @Volatile private var pipeOut: java.io.OutputStream? = null
-    private var pipeReadFd: android.os.ParcelFileDescriptor? = null
-    @Volatile private var pipeNeedsPreroll = false
     @Volatile private var sessionActive = false
     @Volatile private var sessionReady = false
     private var sessionStartMs = 0L
-    @Volatile private var sessionSawSpeech = false
-    @Volatile private var lastSessionLoudMs = 0L
-    private fun useGate() = gateSupported && pipeSupported
+    private fun useGate() = gateSupported && !gateBroken
 
     private fun ringAppend(data: ByteArray, n: Int) {
         synchronized(ringLock) {
@@ -594,6 +632,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         if (gateActive || !conversationOn) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
         gateActive = true
+        val gen = gateGeneration
         status.text = "待機中"
         micThread = kotlin.concurrent.thread(name = "muse-mic-pipeline") {
             var record: AudioRecord? = null
@@ -604,7 +643,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
             }
             if (record == null) {
                 DeviceBridge.current?.emit("mic.debug", JSONObject().put("error", "init_failed").put("attempts", attempts))
-                main.post { if (conversationOn && useGate()) { pipeSupported = false; if (!listening) startLegacyListening() } }
+                main.post { if (conversationOn && useGate()) { gateBroken = true; gateActive = false; if (!listening) startLegacyListening() } }
                 return@thread
             }
             micRecord = record
@@ -612,7 +651,8 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
             try { record.startRecording() } catch (_: Exception) { return@thread }
             val chunk = ByteArray(2048) // 1024 samples = 64 ms
             var loudChunks = 0
-            while (gateActive) {
+            while (gateActive && gen == gateGeneration) {
+                if (monitorPaused) { try { Thread.sleep(30) } catch (_: Exception) { }; continue }
                 val n = try { record.read(chunk, 0, chunk.size) } catch (_: Exception) { -1 }
                 if (n <= 0) continue
                 var sum = 0.0
@@ -622,45 +662,39 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
                 liveRms = rms
                 if (rms > livePeak) livePeak = rms
                 when (pipeState) {
-                    PipeState.SESSION -> {
-                        if (rms > SESSION_LOUD_RMS) { sessionSawSpeech = true; lastSessionLoudMs = System.currentTimeMillis() }
-                        val out = pipeOut
-                        if (out != null) {
-                            try {
-                                if (pipeNeedsPreroll) { out.write(ringSnapshot()); pipeNeedsPreroll = false }
-                                out.write(chunk, 0, n); out.flush()
-                            } catch (_: Exception) { /* pipe closed by session end */ }
-                            // The service finalises a stream-fed session when
-                            // the stream ends, not on its own silence timer:
-                            // once speech has been seen and ~1.3 s of quiet
-                            // follows, close the pipe (EOF) so it can answer.
-                            if (sessionSawSpeech && System.currentTimeMillis() - lastSessionLoudMs > SESSION_SILENCE_EOF_MS) {
-                                try { out.close() } catch (_: Exception) { }
-                                pipeOut = null
-                            }
-                        }
-                    }
                     PipeState.MONITOR -> {
                         ringAppend(chunk, n)
                         if (rms > GATE_RMS_TRIGGER) {
                             loudChunks++
-                            if (loudChunks >= 2) { loudChunks = 0; main.post { startGateSession() } }
+                            if (loudChunks >= 2) { loudChunks = 0; main.post { startDirectSession() } }
                         } else loudChunks = 0
                     }
                     PipeState.PLAYBACK -> {
                         ringAppend(chunk, n)
                         if (rms > bargePeakRms) bargePeakRms = rms
-                        if (rms > BARGE_RMS_TRIGGER) {
-                            loudChunks++
-                            if (loudChunks >= BARGE_CONSECUTIVE_READS) { loudChunks = 0; main.post { interruptFromPipeline() } }
-                        } else loudChunks = 0
+                        // No AEC on this device: measure the playback
+                        // leakage level during the first ~250 ms, then
+                        // trigger only on a sustained rise well above it.
+                        if (leakSamples < 4) {
+                            leakSum += rms; leakSamples++
+                            if (leakSamples == 4) leakBaseline = leakSum / 4.0
+                            loudChunks = 0
+                        } else {
+                            val trigger = maxOf(leakBaseline * 1.8, 350.0)
+                            if (rms > trigger) {
+                                loudChunks++
+                                if (loudChunks >= BARGE_CONSECUTIVE_READS) { loudChunks = 0; main.post { interruptFromPipeline() } }
+                            } else loudChunks = 0
+                        }
                     }
                 }
             }
         }
     }
     private fun stopGate() {
+        gateGeneration++
         gateActive = false
+        monitorPaused = false
         pipeState = PipeState.MONITOR
         try { micRecord?.stop() } catch (_: Exception) {}
         micRecord?.release()
@@ -678,16 +712,30 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         LocalClient.execute(this, "speech.stop", JSONObject()) { }
         echoGuarded = false
         pipeState = PipeState.MONITOR
-        startGateSession()
+        startDirectSession()
     }
-    private fun startGateSession() {
-        if (!conversationOn || pipeState == PipeState.SESSION || listening || sessionActive || !useGate()) return
+    private fun logSession(outcome: String, error: Int = -1, hasText: Boolean = false) {
+        DeviceBridge.current?.emit("session.debug", JSONObject()
+            .put("mode", if (useGate()) "gate-direct" else "legacy")
+            .put("outcome", outcome)
+            .put("error", error)
+            .put("has_text", hasText)
+            .put("release_mode", useReleaseMode)
+            .put("duration_ms", if (sessionStartMs > 0L) System.currentTimeMillis() - sessionStartMs else -1L))
+    }
+    // Gate-triggered session: the monitor record hands the microphone to
+    // a plain direct-mic recogniser session (the design that has always
+    // worked on this device). The record is only stopped, not released,
+    // so monitoring resumes quickly afterwards; if a session cannot
+    // start while the record exists, the guard loop switches hand-off
+    // to a full release (useReleaseMode) and retries once.
+    private fun startDirectSession() {
+        if (!conversationOn || listening || sessionActive || echoGuarded || !useGate()) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) { status.setText(R.string.voice_unavailable); return }
+        monitorPaused = true
+        if (useReleaseMode) stopGate() else try { micRecord?.stop() } catch (_: Exception) { }
         try {
-            val pipe = android.os.ParcelFileDescriptor.createPipe()
-            pipeReadFd = pipe[0]
-            pipeOut = android.os.ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
-            pipeNeedsPreroll = true
             recognizer?.destroy()
             recognizer = SpeechRecognizer.createSpeechRecognizer(this)
             recognizer?.setRecognitionListener(this)
@@ -699,41 +747,39 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
                 .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
                 .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2000L)
                 .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 6000L)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 10000L)
-                .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pipe[0]))
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 10000L))
             sessionActive = true
-            pipeState = PipeState.SESSION
             sessionReady = false
-            sessionSawSpeech = false
-            lastSessionLoudMs = 0L
             sessionStartMs = System.currentTimeMillis()
+            lastCallbackMs = System.currentTimeMillis()
             listening = true
             status.setText(R.string.voice_recording)
         } catch (_: Exception) {
-            pipeSupported = false
-            endGateSession()
-            startLegacyListening()
+            sessionActive = false
+            listening = false
+            resumeMonitor()
         }
     }
-    private fun endGateSession() {
-        sessionActive = false
-        if (pipeState == PipeState.SESSION) pipeState = PipeState.MONITOR
-        try { pipeOut?.close() } catch (_: Exception) {}
-        pipeOut = null
-        try { pipeReadFd?.close() } catch (_: Exception) {}
-        pipeReadFd = null
+    private fun resumeMonitor() {
+        if (!conversationOn || !useGate()) return
+        if (useReleaseMode || micRecord == null) {
+            monitorPaused = false
+            if (!gateActive) startGate()
+            return
+        }
+        try { micRecord?.startRecording() } catch (_: Exception) {
+            useReleaseMode = true
+            stopGate()
+            monitorPaused = false
+            startGate()
+            return
+        }
+        monitorPaused = false
     }
-    private fun pipeSessionFailed() {
-        // The recognition service rejected (or ignored) the audio pipe:
-        // fall back to the legacy direct-mic loop for this conversation.
-        // The unified record must close first so the recogniser can own
-        // the microphone directly.
-        pipeSupported = false
-        endGateSession()
-        stopGate()
+    private fun endDirectSession() {
+        sessionActive = false
         listening = false
-        recognizer?.cancel()
-        if (conversationOn && !echoGuarded) startLegacyListening()
+        if (useGate() && conversationOn && !echoGuarded) resumeMonitor()
     }
 
     private fun startListening() {
@@ -773,12 +819,25 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     private var lastTurnAtMs = 0L
     private var currentTurnId = ""
     private val recentTurns = ArrayDeque<String>()
+    private fun normalizeForEcho(s: String): String =
+        s.replace(Regex("[\\s\\p{Punct}。、！？…「」]"), "")
     private fun sendTranscript(text: String) {
         // Dedup: identical text within 15 s is a re-emitted result or a
         // repeat send, not a new utterance (observed in the field as
         // duplicate deliveries with different event ids).
         val now = System.currentTimeMillis()
         if (text == lastSentText && now - lastSentAtMs < 15_000L) return
+        // Echo guard: without AEC, a barge-in session can pick up Muse's
+        // own playback. If the recognised text is a fragment of what Muse
+        // was just saying, discard it instead of answering herself.
+        if (lastSpokenText.isNotBlank() && now - lastSpokenAtMs < 15_000L) {
+            val spokenNorm = normalizeForEcho(lastSpokenText)
+            val textNorm = normalizeForEcho(text)
+            if (spokenNorm.length >= 8 && textNorm.length >= 4 && spokenNorm.contains(textNorm)) {
+                status.text = "エコーを破棄しました"
+                return
+            }
+        }
         lastSentText = text
         lastSentAtMs = now
         // Turn coalescing: a send within 2.5 s of the previous one is a
@@ -820,8 +879,12 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         lastCallbackMs = System.currentTimeMillis()
         unmuteBeeps()
         abandonFocus()
-        if (sessionActive) endGateSession()
-        val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+        var text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+        if (sessionActive) {
+            var outcome = "results"
+            if (text.isBlank() && lastPartialText.isNotBlank()) { text = lastPartialText; outcome = "results_rescued" }
+            logSession(outcome, -1, text.isNotBlank())
+        }
         lastFramePath = pendingFramePath
         pendingFramePath = null
         if (text.isNotBlank()) {
@@ -829,11 +892,12 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
             transcript.text = text
             if (conversationOn) sendTranscript(text)
         }
-        scheduleRestart()
+        if (sessionActive) endDirectSession() else scheduleRestart()
     }
     override fun onPartialResults(results: Bundle) {
         // Live subtitles: show the in-progress recognition so the user can
         // see their words being picked up; dimmed until the final result.
+        lastCallbackMs = System.currentTimeMillis()
         val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
         if (text.isNotBlank()) {
             transcript.setTextColor(getColor(R.color.ink_dim))
@@ -846,12 +910,29 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     }
 
     override fun onError(error: Int) {
+        if (ignoreNextError && error == SpeechRecognizer.ERROR_CLIENT) { ignoreNextError = false; return }
         listening = false
         lastCallbackMs = System.currentTimeMillis()
         unmuteBeeps()
         abandonFocus()
-        if (sessionActive && !sessionReady && error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) { pipeSessionFailed(); return }
-        if (sessionActive) endGateSession()
+        if (sessionActive) {
+            // Gate session ended in error: rescue the latest partial as
+            // the utterance when there is one - the user did speak, the
+            // service just never finalised it.
+            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                logSession("error", error, false)
+                endDirectSession()
+                stopConversation()
+                return
+            }
+            val rescued = lastPartialText.isNotBlank()
+            logSession(if (rescued) "error_rescued" else "error", error, rescued)
+            val partial = lastPartialText
+            status.text = getString(R.string.voice_error, error)
+            endDirectSession()
+            if (rescued && conversationOn) sendTranscript(partial)
+            return
+        }
         // A client error caused by the echo guard's own cancel is not a
         // failure: the guard restarts listening when TTS goes idle.
         if (guardCancelling && error == SpeechRecognizer.ERROR_CLIENT) { guardCancelling = false; return }
@@ -928,9 +1009,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         // 1024-sample reads (~64 ms each) it must persist. Field tuning
         // may adjust these after real-device tests.
         private const val BARGE_RMS_TRIGGER = 1300.0
-        private const val GATE_RMS_TRIGGER = 160.0
-        private const val SESSION_LOUD_RMS = 250.0
-        private const val SESSION_SILENCE_EOF_MS = 1300L
+        private const val GATE_RMS_TRIGGER = 55.0
         private const val BARGE_CONSECUTIVE_READS = 3
         // Standing instruction attached to every voice.text sent from
         // this screen, so replies suit live spoken conversation.

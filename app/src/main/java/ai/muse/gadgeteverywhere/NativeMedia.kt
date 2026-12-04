@@ -35,6 +35,7 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
     @Volatile private var speechState = "initializing"
     fun isSpeechActive(): Boolean = speechState == "speaking" || speechState == "queued" || speechState == "synthesizing"
     @Volatile private var speechJob = ""
+    @Volatile private var speechText = ""
     // Edge TTS (online, ja-JP-NanamiNeural by default): synthesis runs on
     // a worker thread through the bundled Python runtime; the MP3 plays
     // on this dedicated player. speechStatus/stop keep the same contract
@@ -186,6 +187,7 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
     fun speak(params: JSONObject): JSONObject {
         val text = params.getString("text")
         require(text.isNotBlank() && text.length <= TextToSpeech.getMaxSpeechInputLength()) { "speech text is empty or too long" }
+        speechText = text
         val locale = Locale.forLanguageTag(params.optString("language", Locale.getDefault().toLanguageTag()))
         val rate = params.optDouble("rate", 1.0)
         require(rate.isFinite() && rate in 0.5..2.0) { "rate must be 0.5..2.0" }
@@ -343,6 +345,7 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
 
     fun speechStatus(): JSONObject = JSONObject().put("ready", speechReady).put("state", speechState)
         .put("job_id", speechJob)
+        .put("text", speechText)
         .put("engine", if (speechEngine.isNotEmpty()) speechEngine else tts?.defaultEngine ?: JSONObject.NULL)
         .put("voice", if (speechVoice.isNotEmpty()) speechVoice else tts?.voice?.name ?: JSONObject.NULL)
         .put("language", tts?.voice?.locale?.toLanguageTag() ?: JSONObject.NULL)
@@ -352,6 +355,7 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
         speechPlayer.stop()
         speechPlayer.clearMediaItems()
         edgeFallbackText = null
+        speechText = ""
         speechState = "stopped"
         GadgetService.playbackActive(false, "speech")
         return speechStatus()
