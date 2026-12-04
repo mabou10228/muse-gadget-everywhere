@@ -83,7 +83,6 @@ class SettingsActivity : Activity() {
         section(R.string.settings_privacy, R.string.settings_privacy_help)
         toggle("notify_muse", R.string.notify_muse)
         toggle("edge_tts", R.string.edge_tts, true)
-        toggle("always_listen", R.string.always_listen, true)
         toggle("developer", R.string.developer_mode)
         content.addView(Ui.primaryButton(this, getString(R.string.save_settings)).apply {
             setOnClickListener {

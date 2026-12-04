@@ -148,8 +148,8 @@ class VoiceActivity : Activity(), RecognitionListener {
                 // short silence. Recognisers may ignore these extras; the
                 // loop restart covers the ones that do.
                 .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2000L)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 20000L)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 30000L))
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 6000L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 10000L))
             listening = true
             status.setText(R.string.voice_recording)
         } catch (_: Exception) { status.setText(R.string.voice_unavailable) }
@@ -159,7 +159,7 @@ class VoiceActivity : Activity(), RecognitionListener {
         if (code == 1 && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startListening()
         else status.setText(R.string.voice_permission)
     }
-    private fun scheduleRestart(delayMs: Long = 0L) {
+    private fun scheduleRestart(delayMs: Long = 400L) {
         if (!loopEnabled || isDestroyed) return
         restartHandler.removeCallbacksAndMessages(null)
         restartHandler.postDelayed({ if (loopEnabled && !listening && !isDestroyed) startListening() }, delayMs)
@@ -167,12 +167,6 @@ class VoiceActivity : Activity(), RecognitionListener {
     override fun onResults(results: Bundle) {
         listening = false
         unmuteBeeps()
-        if (suppressNextResults) {
-            suppressNextResults = false
-            lastPartialText = ""
-            scheduleRestart()
-            return
-        }
         transcript.setText(results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty())
         // Pair the text with the frame captured when this utterance began.
         lastFramePath = pendingFramePath
@@ -186,33 +180,8 @@ class VoiceActivity : Activity(), RecognitionListener {
     override fun onPartialResults(results: Bundle) {
         val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
         transcript.setText(text)
-        if (text.isNotBlank() && text != lastPartialText) {
-            lastPartialText = text
-            lastPartialAtMs = System.currentTimeMillis()
-            restartHandler.removeCallbacks(partialCheck)
-            restartHandler.postDelayed(partialCheck, 2_600L)
-        }
     }
 
-    // Self-endpointing, same contract as the conversation screen: the
-    // service tolerates long silences; a stable partial is committed by
-    // the app itself so thinking pauses never cut the session.
-    private var lastPartialText = ""
-    private var lastPartialAtMs = 0L
-    private var suppressNextResults = false
-    private val partialCheck = Runnable {
-        if (!loopEnabled || !listening || isDestroyed) return@Runnable
-        val text = lastPartialText.trim()
-        if (text.isEmpty()) return@Runnable
-        if (System.currentTimeMillis() - lastPartialAtMs < 2_500L) return@Runnable
-        lastPartialText = ""
-        suppressNextResults = true
-        transcript.setText(text)
-        sendTranscript(auto = true)
-        try { recognizer?.cancel() } catch (e: Exception) { }
-        listening = false
-        scheduleRestart(0L)
-    }
     override fun onError(error: Int) {
         listening = false
         unmuteBeeps()
@@ -220,12 +189,10 @@ class VoiceActivity : Activity(), RecognitionListener {
         // Permission and client errors do not heal by retrying; transient
         // errors (timeout, no match, network, busy) restart the loop.
         if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || error == SpeechRecognizer.ERROR_CLIENT) loopEnabled = false
-        else scheduleRestart(300L)
+        else scheduleRestart(800L)
     }
     override fun onReadyForSpeech(params: Bundle?) {}
     override fun onBeginningOfSpeech() {
-        // The start beep has played by now; replies must stay audible.
-        unmuteBeeps()
         // The moment speech starts: snapshot the latest pre-captured frame
         // (no shutter, no session restart) so it pairs with this utterance.
         pendingFramePath = null

@@ -50,7 +50,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     private lateinit var preview: TextureView
     private lateinit var status: TextView
     private lateinit var transcript: TextView
-    private lateinit var toggle: Button
+    private lateinit var toggle: android.widget.ImageButton
     private val thread = HandlerThread("muse-conversation-camera")
     private lateinit var worker: Handler
     private val main = Handler(Looper.getMainLooper())
@@ -109,14 +109,12 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     private val ttsGuard = object : Runnable {
         override fun run() {
             if (!conversationOn) return
-            commitPartialIfStable()
             LocalClient.execute(this@ConversationActivity, "speech.status", JSONObject()) { result ->
                 val state = result.optJSONObject("payload")?.optString("state") ?: ""
                 if (!conversationOn) return@execute
                 if ((state == "speaking" || state == "queued" || state == "synthesizing") && listening) {
                     echoGuarded = true
                     guardCancelling = true
-                    prosody.stop()
                     recognizer?.cancel()
                     listening = false
                     startBargeMonitor()
@@ -137,8 +135,6 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     // partial text has been stable for a few seconds.
     private var lastPartialText = ""
     private var lastPartialAtMs = 0L
-    private var suppressNextResults = false
-    private val prosody = ProsodyMonitor()
     private var lastFramePath: String? = null
     // Barge-in: while Muse speaks, a lightweight AudioRecord monitor
     // watches the microphone level. A clearly louder-than-playback voice
@@ -240,13 +236,17 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         content.addView(transcript)
         status = Ui.bodyText(this)
         content.addView(status)
-        toggle = Ui.primaryButton(this, getString(R.string.conversation_start)).apply {
+        toggle = android.widget.ImageButton(this).apply {
+            setImageResource(R.drawable.ic_mic)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(getColor(R.color.accent))
+            }
+            setPadding(40, 40, 40, 40)
+            contentDescription = getString(R.string.conversation_start)
             setOnClickListener { if (conversationOn) stopConversation() else startConversation() }
         }
         content.addView(toggle)
-        content.addView(Ui.secondaryButton(this, "Claudeを止める（割り込み）").apply {
-            setOnClickListener { interruptMuse() }
-        })
         setContentView(scroll)
     }
 
@@ -258,7 +258,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2); return
         }
         conversationOn = true
-        toggle.text = getString(R.string.conversation_stop)
+        toggle.setImageResource(R.drawable.ic_stop)
         if (camera == null) openCamera()
         main.removeCallbacks(ttsGuard)
         main.post(ttsGuard)
@@ -276,8 +276,8 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         unmuteBeeps()
         recognizer?.cancel()
         listening = false
-        toggle.text = getString(R.string.conversation_start)
-        status.setText(R.string.conversation_title)
+        toggle.setImageResource(R.drawable.ic_mic)
+        status.text = ""
     }
 
     @SuppressLint("MissingPermission")
@@ -343,7 +343,6 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
 
     private fun startListening() {
         if (listening || !conversationOn) return
-        prosody.reset(); prosody.start()
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2); return
         }
@@ -358,13 +357,13 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
                 .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
                 .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2000L)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 20000L)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 30000L))
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 6000L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 10000L))
             listening = true
             status.setText(R.string.voice_recording)
         } catch (_: Exception) { status.setText(R.string.voice_unavailable) }
     }
-    private fun scheduleRestart(delayMs: Long = 0L) {
+    private fun scheduleRestart(delayMs: Long = 400L) {
         if (!conversationOn || isDestroyed) return
         restartHandler.removeCallbacksAndMessages(null)
         restartHandler.postDelayed({ if (conversationOn && !listening && !isDestroyed) startListening() }, delayMs)
@@ -408,7 +407,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
                 .put("turn_id", currentTurnId).put("continuation", continuation)
                 .apply { if (wantsImage) lastFramePath?.let { put("image_path", it) } })
             .put("notify", true).put("ttl_s", 300)) { }
-        status.text = if (wantsImage) "Claudeに送信しました（画像つき）: $text" else "Claudeに送信しました: $text"
+        status.text = if (wantsImage) "ミューズに送信しました（画像つき）: $text" else "ミューズに送信しました: $text"
         // Thinking cue: if no reply has started within a moment, the
         // device itself plays a short cached Nanami filler so the wait
         // does not feel like a dead connection.
@@ -420,12 +419,6 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         listening = false
         lastCallbackMs = System.currentTimeMillis()
         unmuteBeeps()
-        if (suppressNextResults) {
-            suppressNextResults = false
-            lastPartialText = ""
-            if (conversationOn) scheduleRestart(0L)
-            return
-        }
         val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
         lastFramePath = pendingFramePath
         pendingFramePath = null
@@ -450,31 +443,6 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         }
     }
 
-    private fun commitPartialIfStable() {
-        if (!conversationOn || !listening || echoGuarded) return
-        val text = lastPartialText.trim()
-        if (text.isEmpty()) return
-        // Prosody: a falling final contour commits promptly; a level or
-        // rising tail (continuation / question contour) gets more
-        // patience before the app decides the utterance is over.
-        // Only a flat, trailing-off ending (continuation intonation)
-        // earns extra patience, and only +1 s: a rising final contour
-        // in Japanese is usually a question, which is complete and
-        // must not be delayed, and a falling ending is a plain
-        // statement. Conversation speed wins over prosody cleverness.
-        val stableMs = when (prosody.lastEnding) {
-            ProsodyMonitor.Ending.LEVEL -> 3_500L
-            else -> 2_500L
-        }
-        if (System.currentTimeMillis() - lastPartialAtMs < stableMs) return
-        lastPartialText = ""
-        suppressNextResults = true
-        transcript.setTextColor(getColor(R.color.ink))
-        sendTranscript(text)
-        try { recognizer?.cancel() } catch (e: Exception) { }
-        listening = false
-        scheduleRestart(0L)
-    }
     override fun onError(error: Int) {
         listening = false
         lastCallbackMs = System.currentTimeMillis()
@@ -484,11 +452,10 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         if (guardCancelling && error == SpeechRecognizer.ERROR_CLIENT) { guardCancelling = false; return }
         status.text = getString(R.string.voice_error, error)
         if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || error == SpeechRecognizer.ERROR_CLIENT) stopConversation()
-        else scheduleRestart(300L)
+        else scheduleRestart(800L)
     }
     override fun onReadyForSpeech(params: Bundle?) { lastCallbackMs = System.currentTimeMillis(); lastPartialText = ""; lastPartialAtMs = 0L }
     override fun onBeginningOfSpeech() {
-        unmuteBeeps()
         lastCallbackMs = System.currentTimeMillis()
         pendingFramePath = null
         // While backgrounded the preview is stopped and the buffered frame
@@ -530,7 +497,6 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         backgrounded = false
         // This screen runs its own loop; the service's always-on engine
         // stays suspended until the screen is destroyed.
-        LiveVoiceEngine.suspended = true
     }
     override fun onStop() {
         // Background continuation: the camera and preview stop with the
@@ -545,7 +511,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         if (!conversationOn) stopConversation()
         super.onStop()
     }
-    override fun onDestroy() { LiveVoiceEngine.suspended = false; stopConversation(); recognizer?.destroy(); thread.quitSafely(); super.onDestroy() }
+    override fun onDestroy() { stopConversation(); recognizer?.destroy(); thread.quitSafely(); super.onDestroy() }
     override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) { openCamera() }
     override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {}
     override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {}

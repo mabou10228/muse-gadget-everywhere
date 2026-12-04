@@ -47,7 +47,6 @@ class GadgetService : Service() {
         }
     }
     private var bridge: DeviceBridge? = null
-    private var liveVoice: LiveVoiceEngine? = null
     private var state = "starting"
     private val playing = mutableSetOf<String>()
     @Volatile private var destroyed = false
@@ -59,9 +58,6 @@ class GadgetService : Service() {
         lastState = "starting"
         foreground()
         if (!destroyed && runner?.isAlive != true) bridge = DeviceBridge(this)
-        // Always-on live voice: talk to Muse with no button presses
-        // while the service runs (setting always_listen, default on).
-        liveVoice = LiveVoiceEngine(this).also { it.start() }
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (destroyed) return START_NOT_STICKY
@@ -149,8 +145,6 @@ class GadgetService : Service() {
     }
     override fun onDestroy() {
         destroyed = true
-        liveVoice?.stop()
-        liveVoice = null
         if (state != "error") lastState = "stopped"
         try { if (bridge != null && Python.isStarted()) Python.getInstance().getModule("androidtv.service").callAttr("stop") } catch (_: Exception) { }
         bridge?.close()
