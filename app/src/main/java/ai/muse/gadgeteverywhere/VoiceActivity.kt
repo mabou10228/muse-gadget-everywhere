@@ -89,8 +89,23 @@ class VoiceActivity : Activity(), RecognitionListener {
         setContentView(scroll)
     }
     private val audioManager by lazy { getSystemService(AUDIO_SERVICE) as AudioManager }
-    private fun muteBeeps() { if (Build.VERSION.SDK_INT >= 23) audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0) }
-    private fun unmuteBeeps() { if (Build.VERSION.SDK_INT >= 23) audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0) }
+    // See ConversationActivity: the recogniser beeps do not ride
+    // STREAM_MUSIC on this device, so mute every candidate stream while
+    // listening and restore on results.
+    private val BEEP_STREAMS = intArrayOf(
+        AudioManager.STREAM_MUSIC, AudioManager.STREAM_NOTIFICATION,
+        AudioManager.STREAM_SYSTEM, AudioManager.STREAM_DTMF,
+        AudioManager.STREAM_VOICE_CALL, AudioManager.STREAM_ASSISTANT,
+    )
+    private fun setBeepsMuted(muted: Boolean) {
+        if (Build.VERSION.SDK_INT < 23) return
+        val direction = if (muted) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE
+        for (stream in BEEP_STREAMS) {
+            try { audioManager.adjustStreamVolume(stream, direction, 0) } catch (_: Exception) { }
+        }
+    }
+    private fun muteBeeps() = setBeepsMuted(true)
+    private fun unmuteBeeps() = setBeepsMuted(false)
     private var lastSentText = ""
     private var lastSentAtMs = 0L
     private fun sendTranscript(auto: Boolean) {

@@ -298,8 +298,19 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     }
 
     private val audioManager by lazy { getSystemService(AUDIO_SERVICE) as AudioManager }
-    private fun muteBeeps() { if (Build.VERSION.SDK_INT >= 23) audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0) }
-    private fun unmuteBeeps() { if (Build.VERSION.SDK_INT >= 23) audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0) }
+    // The recogniser's start/end beeps do not ride STREAM_MUSIC on this
+    // device (muting only music changed nothing in the field), so mute
+    // every stream a system beep could use. This only happens while
+    // listening, when Muse is not speaking, and is undone on results.
+    private fun setBeepsMuted(muted: Boolean) {
+        if (Build.VERSION.SDK_INT < 23) return
+        val direction = if (muted) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE
+        for (stream in BEEP_STREAMS) {
+            try { audioManager.adjustStreamVolume(stream, direction, 0) } catch (_: Exception) { }
+        }
+    }
+    private fun muteBeeps() = setBeepsMuted(true)
+    private fun unmuteBeeps() = setBeepsMuted(false)
 
     private fun startListening() {
         if (listening || !conversationOn) return
@@ -471,5 +482,10 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         // Sliding window size for the recent-turns history attached to
         // each voice.text send.
         private const val HISTORY_WINDOW = 8
+        private val BEEP_STREAMS = intArrayOf(
+            AudioManager.STREAM_MUSIC, AudioManager.STREAM_NOTIFICATION,
+            AudioManager.STREAM_SYSTEM, AudioManager.STREAM_DTMF,
+            AudioManager.STREAM_VOICE_CALL, AudioManager.STREAM_ASSISTANT,
+        )
     }
 }
