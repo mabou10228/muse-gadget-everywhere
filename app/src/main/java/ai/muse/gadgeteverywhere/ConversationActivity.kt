@@ -136,8 +136,12 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     // the TTS and hands the floor back to the user.
     @Volatile private var bargeMonitorRunning = false
     private var bargeRecord: AudioRecord? = null
+    @android.annotation.SuppressLint("MissingPermission")
     private fun startBargeMonitor() {
         if (bargeMonitorRunning) return
+        // The conversation only runs with RECORD_AUDIO granted (checked in
+        // startListening); double-check here before opening the recorder.
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) return
         bargeMonitorRunning = true
         kotlin.concurrent.thread(name = "muse-barge-in") {
             var record: AudioRecord? = null
