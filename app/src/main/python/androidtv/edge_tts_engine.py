@@ -14,6 +14,13 @@ import os
 DEFAULT_VOICE = "ja-JP-NanamiNeural"
 
 
+def warmup() -> str:
+    """Import the package early so the first real synthesis is not paying
+    the cold import cost inside the conversation's response latency."""
+    import edge_tts  # noqa: F401
+    return "ok"
+
+
 def synthesize(text: str, voice: str, out_path: str) -> str:
     import edge_tts
 

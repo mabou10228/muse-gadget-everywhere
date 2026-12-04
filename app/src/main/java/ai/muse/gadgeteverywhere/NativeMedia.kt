@@ -52,6 +52,14 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
     @Volatile private var edgeFallbackRate: Double = 1.0
 
     init {
+        // Warm the edge-tts Python module up front so the first reply of
+        // a session does not pay the cold import cost.
+        speechExecutor.execute {
+            try {
+                Startup.ensurePython(context)
+                Python.getInstance().getModule("androidtv.edge_tts_engine").callAttr("warmup")
+            } catch (_: Exception) { }
+        }
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_ENDED) emit("media.ended", status())
@@ -197,6 +205,28 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
         return speechStatus()
     }
 
+    /** Split into sentence chunks so playback can start on the first
+     * sentence while the rest is still synthesising. */
+    private fun splitSentences(text: String): List<String> {
+        val parts = mutableListOf<String>()
+        val current = StringBuilder()
+        for (ch in text) {
+            current.append(ch)
+            if (ch == '。' || ch == '！' || ch == '？' || ch == '\n') {
+                parts.add(current.toString())
+                current.clear()
+            }
+        }
+        if (current.isNotEmpty()) parts.add(current.toString())
+        val merged = mutableListOf<String>()
+        for (part in parts) {
+            if (merged.isNotEmpty() && part.trim().length < 8) {
+                merged[merged.lastIndex] = merged.last() + part
+            } else merged.add(part)
+        }
+        return merged.filter { it.isNotBlank() }.ifEmpty { listOf(text) }
+    }
+
     private fun speakWithEdge(text: String, voice: String, locale: Locale, rate: Double) {
         val job = UUID.randomUUID().toString()
         speechJob = job
@@ -207,32 +237,48 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
         edgeFallbackLocale = locale
         edgeFallbackRate = rate
         speechState = "synthesizing"
+        val chunks = splitSentences(text)
         speechExecutor.execute {
+            var started = false
             try {
                 Startup.ensurePython(context)
-                val relative = "speech/edge-$job.mp3"
-                val file = DeviceBridge.workspaceFile(context, relative)
-                file.parentFile?.mkdirs()
-                Python.getInstance().getModule("androidtv.edge_tts_engine")
-                    .callAttr("synthesize", text, voice, file.absolutePath)
-                mainHandler.post {
-                    if (speechJob != job || speechState == "stopped") return@post
-                    speechState = "queued"
-                    speechPlayer.setMediaItem(MediaItem.fromUri(DeviceBridge.resourceUri(context, relative)))
-                    speechPlayer.prepare()
-                    speechPlayer.play()
+                val module = Python.getInstance().getModule("androidtv.edge_tts_engine")
+                for ((index, chunk) in chunks.withIndex()) {
+                    if (speechJob != job) return@execute
+                    val relative = "speech/edge-$job-$index.mp3"
+                    val file = DeviceBridge.workspaceFile(context, relative)
+                    file.parentFile?.mkdirs()
+                    module.callAttr("synthesize", chunk, voice, file.absolutePath)
+                    val first = !started
+                    started = true
+                    mainHandler.post {
+                        if (speechJob != job || speechState == "stopped") return@post
+                        val item = MediaItem.fromUri(DeviceBridge.resourceUri(context, relative))
+                        if (first) {
+                            speechState = "queued"
+                            speechPlayer.setMediaItem(item)
+                            speechPlayer.prepare()
+                            speechPlayer.play()
+                        } else {
+                            speechPlayer.addMediaItem(item)
+                        }
+                    }
                 }
             } catch (_: Exception) {
                 mainHandler.post {
                     if (speechJob != job || speechState == "stopped") return@post
-                    // Network or synthesis failure: Android TTS takes over.
-                    edgeFallbackText = null
-                    speechEngine = ""
-                    speechVoice = ""
-                    try { speakWithAndroidTts(text, locale, rate) } catch (_: Exception) {
-                        speechState = "error"
-                        emit("speech.error", JSONObject().put("job_id", job))
+                    if (!started) {
+                        // Nothing synthesised at all: Android TTS takes over.
+                        edgeFallbackText = null
+                        speechEngine = ""
+                        speechVoice = ""
+                        try { speakWithAndroidTts(text, locale, rate) } catch (_: Exception) {
+                            speechState = "error"
+                            emit("speech.error", JSONObject().put("job_id", job))
+                        }
                     }
+                    // If some chunks already queued, the rest are dropped
+                    // rather than switching voices mid-utterance.
                 }
             }
         }
