@@ -14,6 +14,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
@@ -34,6 +35,8 @@ class ControlActivity : Activity() {
     private var mediaField: EditText? = null
     private var nameField: EditText? = null
     private var intervalField: EditText? = null
+    private var advanced = false
+    private var navBar: LinearLayout? = null
     private var selectedCast: String? = null
     private var selectedCastName = ""
     private var castLabel: TextView? = null
@@ -55,6 +58,7 @@ class ControlActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         page = state?.getInt("page") ?: 0
+        advanced = state?.getBoolean("advanced") ?: false
         message = state?.getString("message") ?: getString(R.string.demo_message)
         mediaUrl = state?.getString("url") ?: ""
         sceneName = state?.getString("sceneName") ?: ""
@@ -75,6 +79,21 @@ class ControlActivity : Activity() {
         }
         sidebar.addView(brand)
         sidebar.addView(connection)
+        // Minimal home by default: the everyday surface is the connection
+        // status, Talk with Muse, and Settings. Everything else (display,
+        // media, scenes, device tools) stays in the app but is only shown
+        // while this switch is on.
+        sidebar.addView(Switch(this).apply {
+            text = "Show advanced / developer tools"
+            setTextColor(getColor(R.color.ink_dim))
+            textSize = 13f
+            isChecked = advanced
+            setOnCheckedChangeListener { _, checked ->
+                advanced = checked
+                navBar?.visibility = if (advanced) View.VISIBLE else View.GONE
+                if (!advanced) selectPage(0) else selectPage(page)
+            }
+        })
         val nav = LinearLayout(this).apply {
             orientation = if (wide) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             if (!wide) setPadding(0, dp(8), 0, 0)
@@ -100,6 +119,8 @@ class ControlActivity : Activity() {
             }
             navigation.add(button); nav.addView(button)
         }
+        navBar = nav
+        nav.visibility = if (advanced) View.VISIBLE else View.GONE
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, 0, dp(24)) }
         scroll = ScrollView(this).apply { isFillViewport = true; addView(content) }
         if (wide) {
@@ -135,7 +156,7 @@ class ControlActivity : Activity() {
     @android.annotation.SuppressLint("UseCompatTextViewDrawableApis")
     private fun selectPage(index: Int) {
         rememberFields()
-        page = index.coerceIn(0, 4)
+        page = if (advanced) index.coerceIn(0, 4) else 0
         messageField = null; mediaField = null; nameField = null; intervalField = null
         homeState = null; homeHelp = null; serviceButton = null; castLabel = null; resultView = null; details = null
         commandButtons.clear(); content.removeAllViews()
@@ -183,12 +204,15 @@ class ControlActivity : Activity() {
         }
         statusPanel.addView(Ui.actions(this, serviceButton!!, action(R.string.home_pair, command = false) { startActivity(Intent(this, PairActivity::class.java)) }))
         content.addView(statusPanel)
-        content.addView(Ui.sectionTitle(this, getString(R.string.home_try)))
-        content.addView(text(R.string.home_try_help))
-        content.addView(action(R.string.home_try_card, command = false) { selectPage(1) })
         content.addView(action(R.string.conversation_title, true, false) { startActivity(Intent(this, ConversationActivity::class.java)) })
-        content.addView(Ui.sectionTitle(this, getString(R.string.home_cloud)))
-        content.addView(text(R.string.home_cloud_help))
+        content.addView(action(R.string.settings_title, command = false) { startActivity(Intent(this, SettingsActivity::class.java)) })
+        if (advanced) {
+            content.addView(Ui.sectionTitle(this, getString(R.string.home_try)))
+            content.addView(text(R.string.home_try_help))
+            content.addView(action(R.string.home_try_card, command = false) { selectPage(1) })
+            content.addView(Ui.sectionTitle(this, getString(R.string.home_cloud)))
+            content.addView(text(R.string.home_cloud_help))
+        }
     }
     private fun display() {
         heading(R.string.control_display, R.string.display_help)
@@ -347,7 +371,7 @@ class ControlActivity : Activity() {
         } }; dialog.show()
     }
     override fun onSaveInstanceState(out: Bundle) {
-        rememberFields(); out.putInt("page", page); out.putString("message", message); out.putString("url", mediaUrl)
+        rememberFields(); out.putInt("page", page); out.putBoolean("advanced", advanced); out.putString("message", message); out.putString("url", mediaUrl)
         out.putString("sceneName", sceneName); out.putString("sceneInterval", sceneInterval)
         out.putString("cast", selectedCast); out.putString("castName", selectedCastName)
         super.onSaveInstanceState(out)
