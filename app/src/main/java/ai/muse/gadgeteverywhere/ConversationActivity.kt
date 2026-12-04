@@ -122,6 +122,9 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
             // Pipe stall check: a session that never becomes ready means
             // the service is not consuming the pipe - fall back.
             if (sessionActive && !sessionReady && System.currentTimeMillis() - sessionStartMs > 3000L) pipeSessionFailed()
+            // A ready session that produces no result for a long time is
+            // stuck as well (e.g. the service ignored the EOF): fall back.
+            if (sessionActive && sessionReady && System.currentTimeMillis() - sessionStartMs > 20000L) pipeSessionFailed()
             LocalClient.execute(this@ConversationActivity, "speech.status", JSONObject()) { result ->
                 val state = result.optJSONObject("payload")?.optString("state") ?: ""
                 if (!conversationOn) return@execute
@@ -533,6 +536,8 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     @Volatile private var sessionActive = false
     @Volatile private var sessionReady = false
     private var sessionStartMs = 0L
+    @Volatile private var sessionSawSpeech = false
+    @Volatile private var lastSessionLoudMs = 0L
     private fun useGate() = gateSupported && pipeSupported
 
     private fun ringAppend(data: ByteArray, n: Int) {
@@ -618,12 +623,21 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
                 if (rms > livePeak) livePeak = rms
                 when (pipeState) {
                     PipeState.SESSION -> {
+                        if (rms > SESSION_LOUD_RMS) { sessionSawSpeech = true; lastSessionLoudMs = System.currentTimeMillis() }
                         val out = pipeOut
                         if (out != null) {
                             try {
                                 if (pipeNeedsPreroll) { out.write(ringSnapshot()); pipeNeedsPreroll = false }
                                 out.write(chunk, 0, n); out.flush()
                             } catch (_: Exception) { /* pipe closed by session end */ }
+                            // The service finalises a stream-fed session when
+                            // the stream ends, not on its own silence timer:
+                            // once speech has been seen and ~1.3 s of quiet
+                            // follows, close the pipe (EOF) so it can answer.
+                            if (sessionSawSpeech && System.currentTimeMillis() - lastSessionLoudMs > SESSION_SILENCE_EOF_MS) {
+                                try { out.close() } catch (_: Exception) { }
+                                pipeOut = null
+                            }
                         }
                     }
                     PipeState.MONITOR -> {
@@ -690,6 +704,8 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
             sessionActive = true
             pipeState = PipeState.SESSION
             sessionReady = false
+            sessionSawSpeech = false
+            lastSessionLoudMs = 0L
             sessionStartMs = System.currentTimeMillis()
             listening = true
             status.setText(R.string.voice_recording)
@@ -913,6 +929,8 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         // may adjust these after real-device tests.
         private const val BARGE_RMS_TRIGGER = 1300.0
         private const val GATE_RMS_TRIGGER = 160.0
+        private const val SESSION_LOUD_RMS = 250.0
+        private const val SESSION_SILENCE_EOF_MS = 1300L
         private const val BARGE_CONSECUTIVE_READS = 3
         // Standing instruction attached to every voice.text sent from
         // this screen, so replies suit live spoken conversation.
