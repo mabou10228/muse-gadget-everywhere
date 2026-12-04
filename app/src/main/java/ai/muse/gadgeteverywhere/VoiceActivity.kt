@@ -91,9 +91,21 @@ class VoiceActivity : Activity(), RecognitionListener {
     private val audioManager by lazy { getSystemService(AUDIO_SERVICE) as AudioManager }
     private fun muteBeeps() { if (Build.VERSION.SDK_INT >= 23) audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0) }
     private fun unmuteBeeps() { if (Build.VERSION.SDK_INT >= 23) audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0) }
+    private var lastSentText = ""
+    private var lastSentAtMs = 0L
     private fun sendTranscript(auto: Boolean) {
         val text = transcript.text.toString().trim()
         if (text.isEmpty()) return
+        // Dedup: the same text sent again within 15 s is a repeat tap or a
+        // re-emitted result, not a new message (observed in the field as
+        // duplicate deliveries with different event ids).
+        val now = System.currentTimeMillis()
+        if (text == lastSentText && now - lastSentAtMs < 15_000L) {
+            if (auto) status.text = "Already sent (duplicate ignored): $text"
+            return
+        }
+        lastSentText = text
+        lastSentAtMs = now
         LocalClient.execute(this, "events.emit", JSONObject()
             .put("type", "voice.text").put("data", JSONObject().put("text", text).apply { lastFramePath?.let { put("image_path", it) } })
             .put("notify", true).put("ttl_s", 300)) { if (!auto) status.text = it.toString(2) }

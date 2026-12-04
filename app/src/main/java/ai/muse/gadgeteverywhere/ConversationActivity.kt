@@ -230,7 +230,16 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         restartHandler.removeCallbacksAndMessages(null)
         restartHandler.postDelayed({ if (conversationOn && !listening && !isDestroyed) startListening() }, delayMs)
     }
+    private var lastSentText = ""
+    private var lastSentAtMs = 0L
     private fun sendTranscript(text: String) {
+        // Dedup: identical text within 15 s is a re-emitted result or a
+        // repeat send, not a new utterance (observed in the field as
+        // duplicate deliveries with different event ids).
+        val now = System.currentTimeMillis()
+        if (text == lastSentText && now - lastSentAtMs < 15_000L) return
+        lastSentText = text
+        lastSentAtMs = now
         LocalClient.execute(this, "events.emit", JSONObject()
             .put("type", "voice.text").put("data", JSONObject().put("text", text).apply { lastFramePath?.let { put("image_path", it) } })
             .put("notify", true).put("ttl_s", 300)) { }
