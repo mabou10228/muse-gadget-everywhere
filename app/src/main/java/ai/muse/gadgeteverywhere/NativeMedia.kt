@@ -294,6 +294,52 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
         require(tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, speechJob) == TextToSpeech.SUCCESS) { "TTS rejected the utterance" }
     }
 
+    /**
+     * Short "thinking" cue for live voice conversations: if no reply is
+     * being synthesised or spoken yet, play a brief cached Nanami filler
+     * ("少々お待ちください" etc.) so the user hears the request landed.
+     * Fillers are synthesised once and cached as MP3 files; a real reply
+     * replaces the filler on the speech player when it arrives.
+     */
+    fun speakFiller(): JSONObject {
+        if (speechState == "speaking" || speechState == "synthesizing" || speechState == "queued") return speechStatus()
+        if (!AppSettings.read(context).optBoolean("edge_tts", true)) return speechStatus()
+        val cached = FILLER_TEXTS.indices.map { "speech/filler-$it.mp3" }
+            .filter { try { DeviceBridge.workspaceFile(context, it).isFile } catch (_: Exception) { false } }
+        if (cached.isEmpty()) {
+            // First time: synthesise the first filler now and the rest in
+            // the background for later turns.
+            speechExecutor.execute {
+                try {
+                    Startup.ensurePython(context)
+                    val module = Python.getInstance().getModule("androidtv.edge_tts_engine")
+                    FILLER_TEXTS.forEachIndexed { index, filler ->
+                        val file = DeviceBridge.workspaceFile(context, "speech/filler-$index.mp3")
+                        file.parentFile?.mkdirs()
+                        if (!file.isFile) module.callAttr("synthesize", filler, EDGE_DEFAULT_VOICE, file.absolutePath)
+                        if (index == 0) mainHandler.post { playFiller("speech/filler-0.mp3") }
+                    }
+                } catch (_: Exception) { }
+            }
+            return speechStatus()
+        }
+        playFiller(cached.random())
+        return speechStatus()
+    }
+
+    private fun playFiller(relative: String) {
+        if (speechState == "speaking" || speechState == "synthesizing" || speechState == "queued") return
+        speechJob = "filler-" + UUID.randomUUID().toString()
+        speechEngine = EDGE_ENGINE
+        speechVoice = EDGE_DEFAULT_VOICE
+        edgePlayed = false
+        edgeFallbackText = null
+        speechState = "queued"
+        speechPlayer.setMediaItem(MediaItem.fromUri(DeviceBridge.resourceUri(context, relative)))
+        speechPlayer.prepare()
+        speechPlayer.play()
+    }
+
     fun speechStatus(): JSONObject = JSONObject().put("ready", speechReady).put("state", speechState)
         .put("job_id", speechJob)
         .put("engine", if (speechEngine.isNotEmpty()) speechEngine else tts?.defaultEngine ?: JSONObject.NULL)
@@ -324,5 +370,10 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
     companion object {
         private const val EDGE_ENGINE = "microsoft-edge-tts"
         private const val EDGE_DEFAULT_VOICE = "ja-JP-NanamiNeural"
+        private val FILLER_TEXTS = listOf(
+            "はい、少々お待ちください。",
+            "考え中です。少々お待ちを。",
+            "はい、確認しています。",
+        )
     }
 }

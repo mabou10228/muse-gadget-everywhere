@@ -198,6 +198,12 @@ class LiveVoiceEngine(private val context: Context) : RecognitionListener {
                 .put("session_window", HISTORY_WINDOW)
                 .apply { if (wantsImage) lastFramePath?.let { put("image_path", it) } })
             .put("notify", true).put("ttl_s", 300)) { }
+        // Thinking cue, same as the conversation screen: after a short
+        // delay the device plays a cached Nanami filler if no reply has
+        // started yet (speech.filler itself no-ops when one has).
+        main.postDelayed({
+            if (running) LocalClient.execute(context, "speech.filler", JSONObject()) { }
+        }, 1200L)
     }
 
     // --- Barge-in: while Muse speaks, watch the raw microphone level;

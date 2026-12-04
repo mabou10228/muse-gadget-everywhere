@@ -368,6 +368,12 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
                 .apply { if (wantsImage) lastFramePath?.let { put("image_path", it) } })
             .put("notify", true).put("ttl_s", 300)) { }
         status.text = if (wantsImage) "Sent to Muse (with image): $text" else "Sent to Muse: $text"
+        // Thinking cue: if no reply has started within a moment, the
+        // device itself plays a short cached Nanami filler so the wait
+        // does not feel like a dead connection.
+        main.postDelayed({
+            LocalClient.execute(this, "speech.filler", JSONObject()) { }
+        }, 1200L)
     }
     override fun onResults(results: Bundle) {
         listening = false
