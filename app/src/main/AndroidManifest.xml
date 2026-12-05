@@ -31,6 +31,7 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <!-- Android 11+ package visibility: tv.launch must resolve other apps'
@@ -80,10 +81,11 @@
         <activity android:name=".DisplayActivity" android:exported="false" android:launchMode="singleTop" />
         <activity android:name=".VoiceActivity" android:exported="false" />
         <activity android:name=".CameraActivity" android:exported="false" />
+        <activity android:name=".ConversationActivity" android:exported="false" />
         <service
             android:name=".GadgetService"
             android:exported="false"
-            android:foregroundServiceType="connectedDevice|mediaPlayback" />
+            android:foregroundServiceType="connectedDevice|mediaPlayback|microphone" />
         <receiver
             android:name=".BootReceiver"
             android:exported="true">
