@@ -143,6 +143,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
             if (sessionActive && sessionReady && System.currentTimeMillis() - lastCallbackMs > 12000L) {
                 ignoreNextError = true
                 recognizer?.cancel()
+                unmuteBeeps(); abandonFocus()
                 val rescued = lastPartialText.isNotBlank()
                 logSession(if (rescued) "timeout_rescued" else "timeout", -1, rescued)
                 val partial = lastPartialText
@@ -477,25 +478,31 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     // device (muting only music changed nothing in the field), so mute
     // every stream a system beep could use. This only happens while
     // listening, when Muse is not speaking, and is undone on results.
-    private val savedVolumes = HashMap<Int, Int>()
+    @Volatile private var beepsMuted = false
     private fun setBeepsMuted(muted: Boolean) {
         if (Build.VERSION.SDK_INT < 23) return
+        // Idempotent: a second mute must never re-capture state, and an
+        // unmute without a preceding mute must do nothing. The app only
+        // toggles the mute FLAG - it never writes volume levels. An
+        // earlier version also drove every stream's volume to 0 and
+        // restored it afterwards; on the real device that pinned the
+        // user's volume at 0 for the whole session (and a missed
+        // restore made it permanent), so the level-writing is removed.
+        if (beepsMuted == muted) return
+        beepsMuted = muted
         val direction = if (muted) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE
         for (stream in BEEP_STREAMS) {
-            try {
-                audioManager.adjustStreamVolume(stream, direction, 0)
-                if (muted) {
-                    // Some routes (USB/XR audio) ignore the mute flag:
-                    // also drive the volume itself to zero, restoring the
-                    // saved level when the session ends.
-                    if (!savedVolumes.containsKey(stream)) savedVolumes[stream] = audioManager.getStreamVolume(stream)
-                    audioManager.setStreamVolume(stream, 0, 0)
-                } else {
-                    savedVolumes[stream]?.let { audioManager.setStreamVolume(stream, it, 0) }
-                }
-            } catch (_: Exception) { }
+            try { audioManager.adjustStreamVolume(stream, direction, 0) } catch (_: Exception) { }
         }
-        if (!muted) savedVolumes.clear()
+        // Leave the media volume in the event log at every transition
+        // so volume problems can be diagnosed from events (the app
+        // cannot read the system audio state directly).
+        try {
+            DeviceBridge.current?.emit("volume.debug", JSONObject()
+                .put("action", if (muted) "mute" else "unmute")
+                .put("music", audioManager.getStreamVolume(AudioManager.STREAM_MUSIC))
+                .put("music_max", audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)))
+        } catch (_: Exception) { }
     }
     private var focusRequest: android.media.AudioFocusRequest? = null
     private fun requestFocus() {
@@ -910,7 +917,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     }
 
     override fun onError(error: Int) {
-        if (ignoreNextError && error == SpeechRecognizer.ERROR_CLIENT) { ignoreNextError = false; return }
+        if (ignoreNextError && error == SpeechRecognizer.ERROR_CLIENT) { ignoreNextError = false; unmuteBeeps(); return }
         listening = false
         lastCallbackMs = System.currentTimeMillis()
         unmuteBeeps()
@@ -956,7 +963,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     }
     override fun onRmsChanged(rms: Float) {}
     override fun onBufferReceived(buffer: ByteArray?) {}
-    override fun onEndOfSpeech() { muteBeeps() }
+    override fun onEndOfSpeech() {}
     override fun onEvent(type: Int, params: Bundle?) {}
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
