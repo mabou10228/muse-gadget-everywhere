@@ -1,6 +1,7 @@
 package ai.muse.gadgeteverywhere
 
 import android.content.Context
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -184,9 +185,34 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
         .put("queue_size", player.mediaItemCount).put("index", player.currentMediaItemIndex)
         .put("volume", player.volume.toDouble()).put("error", mediaError ?: JSONObject.NULL)
 
+    // Anti-stuck-volume guard: the media volume must never be sitting
+    // at zero when a reply starts playing. The last non-zero level seen
+    // is remembered (and never overwritten by a zero); before playback,
+    // a zero (or lower-than-remembered) level is restored to the
+    // remembered one, or to half of maximum when none is known.
+    @Volatile private var savedMusicVolume = -1
+    private fun noteMusicVolume() {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (cur > 0) savedMusicVolume = cur
+        } catch (_: Exception) { }
+    }
+    private fun guardMusicVolume() {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (cur > 0) { savedMusicVolume = cur; return }
+            val target = if (savedMusicVolume > 0) savedMusicVolume
+                else (am.getStreamMaxVolume(AudioManager.STREAM_MUSIC) / 2).coerceAtLeast(1)
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+        } catch (_: Exception) { }
+    }
+
     fun speak(params: JSONObject): JSONObject {
         val text = params.getString("text")
         require(text.isNotBlank() && text.length <= TextToSpeech.getMaxSpeechInputLength()) { "speech text is empty or too long" }
+        guardMusicVolume()
         speechText = text
         val locale = Locale.forLanguageTag(params.optString("language", Locale.getDefault().toLanguageTag()))
         val rate = params.optDouble("rate", 1.0)
@@ -332,6 +358,7 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
 
     private fun playFiller(relative: String) {
         if (speechState == "speaking" || speechState == "synthesizing" || speechState == "queued") return
+        guardMusicVolume()
         speechJob = "filler-" + UUID.randomUUID().toString()
         speechEngine = EDGE_ENGINE
         speechVoice = EDGE_DEFAULT_VOICE
@@ -343,7 +370,9 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
         speechPlayer.play()
     }
 
-    fun speechStatus(): JSONObject = JSONObject().put("ready", speechReady).put("state", speechState)
+    fun speechStatus(): JSONObject {
+        noteMusicVolume()
+        return JSONObject().put("ready", speechReady).put("state", speechState)
         .put("job_id", speechJob)
         .put("text", speechText)
         .put("engine", if (speechEngine.isNotEmpty()) speechEngine else tts?.defaultEngine ?: JSONObject.NULL)
