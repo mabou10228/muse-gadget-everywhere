@@ -378,6 +378,7 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
         .put("engine", if (speechEngine.isNotEmpty()) speechEngine else tts?.defaultEngine ?: JSONObject.NULL)
         .put("voice", if (speechVoice.isNotEmpty()) speechVoice else tts?.voice?.name ?: JSONObject.NULL)
         .put("language", tts?.voice?.locale?.toLanguageTag() ?: JSONObject.NULL)
+    }
 
     fun stopSpeech(): JSONObject {
         tts?.stop()
