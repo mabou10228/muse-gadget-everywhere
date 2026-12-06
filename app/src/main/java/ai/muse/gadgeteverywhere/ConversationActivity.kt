@@ -696,6 +696,23 @@ class ConversationActivity : Activity(), RecognitionListener {
         main.removeCallbacks(beepUnmuteRunnable)
         main.postDelayed(beepUnmuteRunnable, 600L)
     }
+    // Silent-session end beep: a session where the user says nothing
+    // dies as NO_MATCH / SPEECH_TIMEOUT, and its end beep can sound
+    // BEFORE onError arrives - too late to mute from the callback.
+    // So a session that is still speechless after 4 s is muted
+    // pre-emptively and held muted until it actually ends (the end
+    // handlers then schedule the unmute). If speech begins, the watch
+    // is cancelled and the streams come straight back.
+    @Volatile private var sessionSpeechBegan = false
+    @Volatile private var beepSessionGen = 0
+    private fun watchForSilentSessionEnd() {
+        sessionSpeechBegan = false
+        val gen = ++beepSessionGen
+        main.postDelayed({
+            if (gen == beepSessionGen && conversationOn && (sessionActive || listening) &&
+                !sessionSpeechBegan && lastPartialText.isBlank()) muteBeeps()
+        }, 4000L)
+    }
     private fun muteForEndBeep() {
         muteBeeps()
         main.removeCallbacks(beepUnmuteRunnable)
@@ -964,6 +981,7 @@ class ConversationActivity : Activity(), RecognitionListener {
             sessionStartMs = System.currentTimeMillis()
             lastCallbackMs = System.currentTimeMillis()
             listening = true
+            watchForSilentSessionEnd()
             status.setText(R.string.voice_recording)
         } catch (_: Exception) {
             sessionActive = false
@@ -1017,6 +1035,7 @@ class ConversationActivity : Activity(), RecognitionListener {
                 .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
                 .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L))
             listening = true
+            watchForSilentSessionEnd()
             status.setText(R.string.voice_recording)
         } catch (_: Exception) { status.setText(R.string.voice_unavailable) }
     }
@@ -1170,6 +1189,7 @@ class ConversationActivity : Activity(), RecognitionListener {
         lastCallbackMs = System.currentTimeMillis()
         val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
         if (text.isNotBlank()) {
+            sessionSpeechBegan = true
             transcript.setTextColor(getColor(R.color.ink_dim))
             transcript.text = text
             if (text != lastPartialText) {
@@ -1220,6 +1240,10 @@ class ConversationActivity : Activity(), RecognitionListener {
     override fun onReadyForSpeech(params: Bundle?) { lastCallbackMs = System.currentTimeMillis(); lastPartialText = ""; lastPartialAtMs = 0L; sessionReady = true }
     override fun onBeginningOfSpeech() {
         lastCallbackMs = System.currentTimeMillis()
+        // Speech cancels the silent-session watch: unmute right away.
+        sessionSpeechBegan = true
+        main.removeCallbacks(beepUnmuteRunnable)
+        unmuteBeeps()
         pendingFramePath = null
         // While backgrounded the camera is stopped and the buffered frame
         // no longer shows what the user sees: fall back to voice only.
