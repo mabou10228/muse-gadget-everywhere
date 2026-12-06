@@ -151,6 +151,16 @@ class ConversationActivity : Activity(), RecognitionListener {
                 // The reply becomes audible: the same-turn merge window
                 // for follow-up utterances closes here.
                 if (state == "speaking" && replyPending) replyStarted = true
+                // The reply finished playing (idle on two polls in a
+                // row, so a brief gap between queued utterances does
+                // not count): the thinking window is over. A reply
+                // that never becomes audible (e.g. a text-only answer)
+                // also expires with the 60 s merge window, so the
+                // thinking state can never stick on while just waiting.
+                if (replyPending && replyStarted && state == "idle") {
+                    if (++replyIdlePolls >= 2) { replyPending = false; replyStarted = false; replyIdlePolls = 0 }
+                } else replyIdlePolls = 0
+                if (replyPending && !replyStarted && lastTurnAtMs > 0L && System.currentTimeMillis() - lastTurnAtMs > 60_000L) replyPending = false
                 // The echo guard engages only while audio is actually
                 // playing. While a reply is queued or synthesising,
                 // nothing can echo, so normal gate listening keeps
@@ -236,7 +246,7 @@ class ConversationActivity : Activity(), RecognitionListener {
             bars.state = when {
                 playing -> LevelBarsView.State.SPEAKING
                 sessionActive -> LevelBarsView.State.LISTENING
-                preparing || System.currentTimeMillis() - lastSentAtMs < 25_000L -> LevelBarsView.State.THINKING
+                preparing || (replyPending && !replyStarted) -> LevelBarsView.State.THINKING
                 else -> LevelBarsView.State.IDLE
             }
             main.postDelayed(this, 120L)
@@ -479,6 +489,7 @@ class ConversationActivity : Activity(), RecognitionListener {
         echoGuarded = false
         replyPending = false
         replyStarted = false
+        replyIdlePolls = 0
         restartHandler.removeCallbacksAndMessages(null)
         unmuteBeeps()
         recognizer?.cancel()
@@ -936,6 +947,7 @@ class ConversationActivity : Activity(), RecognitionListener {
     // words themselves to tell a correction from a supplement).
     @Volatile private var replyPending = false
     @Volatile private var replyStarted = false
+    @Volatile private var replyIdlePolls = 0
     private val recentTurns = ArrayDeque<String>()
     private fun normalizeForEcho(s: String): String =
         s.replace(Regex("[\\s\\p{Punct}。、！？…「」]"), "")
@@ -1004,11 +1016,15 @@ class ConversationActivity : Activity(), RecognitionListener {
                 .put("turn_id", currentTurnId).put("continuation", continuation)
                 .apply { if (wantsImage) lastFramePath?.let { put("image_path", it) }; SceneMemo.current()?.let { put("scene", it) } })
             .put("notify", true).put("ttl_s", 300)) { }
-        status.text = if (wantsImage) "ミューズに送信しました（画像つき）: $text" else "ミューズに送信しました: $text"
+        // No "sent" confirmation: the utterance already shows as the
+        // transcript, and sending is the normal state. The status line
+        // stays for things out of the ordinary (errors, discards).
+        status.text = ""
         // No spoken filler any more: the wait is shown on screen by the
         // bars' thinking state (a peak travelling left to right).
         replyPending = true
         replyStarted = false
+        replyIdlePolls = 0
     }
     override fun onResults(results: Bundle) {
         listening = false

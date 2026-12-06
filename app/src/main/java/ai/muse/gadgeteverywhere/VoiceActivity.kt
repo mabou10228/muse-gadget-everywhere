@@ -125,7 +125,7 @@ class VoiceActivity : Activity(), RecognitionListener {
         LocalClient.execute(this, "events.emit", JSONObject()
             .put("type", "voice.text").put("data", JSONObject().put("text", text).apply { lastFramePath?.let { put("image_path", it) } })
             .put("notify", true).put("ttl_s", 300)) { if (!auto) status.text = it.toString(2) }
-        if (auto) status.text = "Sent to Muse: $text"
+        if (auto) status.text = ""
     }
     private fun startListening() {
         if (listening) return
