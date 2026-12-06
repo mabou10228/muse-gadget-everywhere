@@ -992,8 +992,9 @@ class ConversationActivity : Activity(), RecognitionListener {
                     DeviceBridge.current?.emit("asr.probe.support", JSONObject()
                         .put("which", which)
                         .put("installed_ondevice_languages", org.json.JSONArray(support.installedOnDeviceLanguages))
-                        .put("pending_ondevice_downloads", org.json.JSONArray(support.pendingOnDeviceDownloads))
-                        .put("supported_ondevice_languages", org.json.JSONArray(support.supportedOnDeviceLanguages)))
+                        .put("pending_ondevice_languages", org.json.JSONArray(support.pendingOnDeviceLanguages))
+                        .put("supported_ondevice_languages", org.json.JSONArray(support.supportedOnDeviceLanguages))
+                        .put("online_languages", org.json.JSONArray(support.onlineLanguages)))
                     recognizer.destroy()
                 }
                 override fun onError(error: Int) {
