@@ -170,6 +170,8 @@ class ConversationActivity : Activity(), RecognitionListener {
             if (monitorPaused) resumeMonitor()
             bargePeakRms = 0.0
             bargeTriggered = false
+            bargeMaxRun = 0
+            bargeTriggerUsed = 0.0
             leakBaseline = 0.0
             leakSamples = 0
             leakSum = 0.0
@@ -188,7 +190,8 @@ class ConversationActivity : Activity(), RecognitionListener {
         if (useGate()) {
             if (pipeState == PipeState.PLAYBACK) {
                 if (bargePeakRms > 0.0 && !bargeTriggered) {
-                    DeviceBridge.current?.emit("barge.debug", JSONObject().put("peak_rms", bargePeakRms.toInt()).put("source", micSourceLabel).put("triggered", false))
+                    DeviceBridge.current?.emit("barge.debug", JSONObject().put("peak_rms", bargePeakRms.toInt()).put("source", micSourceLabel).put("triggered", false)
+                        .put("baseline", leakBaseline.toInt()).put("trigger", bargeTriggerUsed.toInt()).put("max_run", bargeMaxRun))
                 }
                 pipeState = PipeState.MONITOR
             }
@@ -243,6 +246,11 @@ class ConversationActivity : Activity(), RecognitionListener {
     @Volatile private var bargePeakRms = 0.0
     @Volatile private var bargeSource = -1
     @Volatile private var bargeTriggered = false
+    // Barge-in diagnostics for the pipeline path: the leak baseline, the
+    // trigger it produced, and the longest above-trigger run, so a field
+    // test shows WHY a playback was or was not interrupted.
+    @Volatile private var bargeMaxRun = 0
+    @Volatile private var bargeTriggerUsed = 0.0
     private var bargeRecord: AudioRecord? = null
     @android.annotation.SuppressLint("MissingPermission")
     private fun startBargeMonitor() {
@@ -704,6 +712,10 @@ class ConversationActivity : Activity(), RecognitionListener {
             try { record.startRecording() } catch (_: Exception) { return@thread }
             val chunk = ByteArray(2048) // 1024 samples = 64 ms
             var loudChunks = 0
+            val windowRms = DoubleArray(5)
+            var windowSum = 0.0
+            var windowIdx = 0
+            var windowCount = 0
             while (gateActive && gen == gateGeneration) {
                 if (monitorPaused) { try { Thread.sleep(30) } catch (_: Exception) { }; continue }
                 val n = try { record.read(chunk, 0, chunk.size) } catch (_: Exception) { -1 }
@@ -732,18 +744,35 @@ class ConversationActivity : Activity(), RecognitionListener {
                             leakSum += rms; leakSamples++
                             if (leakSamples == 4) leakBaseline = leakSum / 4.0
                             loudChunks = 0
+                            windowSum = 0.0; windowIdx = 0; windowCount = 0
+                            windowRms.fill(0.0)
                         } else {
-                            // Tuned after field feedback (2026-12-06): the
-                            // trigger was too eager - nearby voices and
-                            // short noises stopped playback. Require a
-                            // clearly-above-leak level SUSTAINED for
-                            // ~0.4 s, which a deliberate interruption has
-                            // and ambient voices usually do not.
-                            val trigger = maxOf(leakBaseline * BARGE_TRIGGER_MULTIPLIER, BARGE_TRIGGER_FLOOR)
+                            // Second field tuning (2026-12-06): requiring
+                            // EVERY chunk above the trigger for ~0.4 s
+                            // never fired at all - real speech dips
+                            // between syllables, and a loud leak baseline
+                            // pushed the trigger out of reach (peaks of
+                            // 592-751 were logged with no trigger). Judge
+                            // a sliding window instead: the mean of the
+                            // last 5 chunks (~0.32 s) above a trigger that
+                            // is capped, plus at least 3 chunks in a row
+                            // individually above it.
+                            val trigger = (leakBaseline * BARGE_TRIGGER_MULTIPLIER)
+                                .coerceIn(BARGE_TRIGGER_FLOOR, BARGE_TRIGGER_CAP)
+                            bargeTriggerUsed = trigger
+                            val slot = windowIdx % windowRms.size
+                            windowSum += rms - windowRms[slot]
+                            windowRms[slot] = rms
+                            windowIdx++
+                            if (windowCount < windowRms.size) windowCount++
                             if (rms > trigger) {
                                 loudChunks++
-                                if (loudChunks >= BARGE_SUSTAINED_CHUNKS) { loudChunks = 0; main.post { interruptFromPipeline() } }
+                                if (loudChunks > bargeMaxRun) bargeMaxRun = loudChunks
                             } else loudChunks = 0
+                            if (loudChunks >= 3 && windowCount >= 4 && windowSum / windowCount > trigger) {
+                                loudChunks = 0
+                                main.post { interruptFromPipeline() }
+                            }
                         }
                     }
                 }
@@ -765,7 +794,8 @@ class ConversationActivity : Activity(), RecognitionListener {
     private fun interruptFromPipeline() {
         if (pipeState != PipeState.PLAYBACK || !conversationOn) return
         DeviceBridge.current?.emit("barge.debug", JSONObject()
-            .put("peak_rms", bargePeakRms.toInt()).put("source", micSourceLabel).put("triggered", true))
+            .put("peak_rms", bargePeakRms.toInt()).put("source", micSourceLabel).put("triggered", true)
+            .put("baseline", leakBaseline.toInt()).put("trigger", bargeTriggerUsed.toInt()).put("max_run", bargeMaxRun))
         bargeTriggered = true
         lastInterruptMs = System.currentTimeMillis()
         LocalClient.execute(this, "speech.stop", JSONObject()) { }
@@ -1063,9 +1093,9 @@ class ConversationActivity : Activity(), RecognitionListener {
         private const val BARGE_RMS_TRIGGER = 1300.0
         private const val GATE_RMS_TRIGGER = 55.0
         private const val BARGE_CONSECUTIVE_READS = 3
-        private const val BARGE_TRIGGER_MULTIPLIER = 2.0
-        private const val BARGE_TRIGGER_FLOOR = 450.0
-        private const val BARGE_SUSTAINED_CHUNKS = 6
+        private const val BARGE_TRIGGER_MULTIPLIER = 1.7
+        private const val BARGE_TRIGGER_FLOOR = 400.0
+        private const val BARGE_TRIGGER_CAP = 540.0
         // Standing instruction attached to every voice.text sent from
         // this screen, so replies suit live spoken conversation.
         private const val LIVE_VOICE_INSTRUCTION = "※Live音声対話モード：あなたはユーザーの優秀な秘書・アシスタントとして、丁寧で落ち着いた敬語で応答してください。音声で聞き取りやすいようマークダウン記号や箇条書きは使わず、原則として2〜3文以内で簡潔に要点を答えてください（ただしユーザーから詳細な説明や長い解説を求められた場合のみ、必要な分量をしっかり説明してください）。"
