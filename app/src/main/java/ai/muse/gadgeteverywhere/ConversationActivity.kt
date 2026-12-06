@@ -21,7 +21,10 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.provider.Settings
 import android.speech.RecognitionListener
+import android.speech.RecognitionService
+import android.speech.RecognitionSupportCallback
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.view.Gravity
@@ -483,6 +486,7 @@ class ConversationActivity : Activity(), RecognitionListener {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2); return
         }
         conversationOn = true
+        probeAsrSupport()
         toggle.setImageResource(R.drawable.ic_close)
         toggle.setBackgroundResource(R.drawable.bg_circle_red)
         toggle.contentDescription = getString(R.string.conversation_stop)
@@ -951,6 +955,65 @@ class ConversationActivity : Activity(), RecognitionListener {
             .put("noise_floor", noiseFloorRms.toInt())
             .put("duration_ms", if (sessionStartMs > 0L) System.currentTimeMillis() - sessionStartMs else -1L))
     }
+    // One-shot ASR capability probe (beep-elimination research): which
+    // recognition services exist on this device, which one is the
+    // default, and what the API-33 support check reports for a ja-JP
+    // intent on both the default and the on-device recogniser. Results
+    // go out as asr.probe events so they can be read from the device
+    // log without any user action. Runs once per process.
+    @Volatile private var asrProbeDone = false
+    private fun probeAsrSupport() {
+        if (asrProbeDone) return
+        asrProbeDone = true
+        try {
+            val services = packageManager.queryIntentServices(Intent(RecognitionService.SERVICE_INTERFACE), 0)
+                .map { "${it.serviceInfo.packageName}/${it.serviceInfo.name}" }
+            val data = JSONObject()
+                .put("sdk", Build.VERSION.SDK_INT)
+                .put("recognition_available", SpeechRecognizer.isRecognitionAvailable(this))
+                .put("default_service", try { Settings.Secure.getString(contentResolver, "voice_recognition_service") ?: "null" } catch (e: Exception) { "error: ${e.message}" })
+                .put("services", org.json.JSONArray(services))
+            if (Build.VERSION.SDK_INT >= 31) {
+                data.put("ondevice_available", SpeechRecognizer.isOnDeviceRecognitionAvailable(this))
+            }
+            DeviceBridge.current?.emit("asr.probe", data)
+        } catch (e: Exception) {
+            DeviceBridge.current?.emit("asr.probe", JSONObject().put("error", e.message ?: "probe failed"))
+            return
+        }
+        if (Build.VERSION.SDK_INT < 33) return
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ja-JP")
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        fun check(which: String, recognizer: SpeechRecognizer) {
+            recognizer.checkRecognitionSupport(intent, executor, object : RecognitionSupportCallback {
+                override fun onSupportResult(support: android.speech.RecognitionSupport) {
+                    DeviceBridge.current?.emit("asr.probe.support", JSONObject()
+                        .put("which", which)
+                        .put("installed_ondevice_languages", org.json.JSONArray(support.installedOnDeviceLanguages))
+                        .put("pending_ondevice_downloads", org.json.JSONArray(support.pendingOnDeviceDownloads))
+                        .put("supported_ondevice_languages", org.json.JSONArray(support.supportedOnDeviceLanguages)))
+                    recognizer.destroy()
+                }
+                override fun onError(error: Int) {
+                    DeviceBridge.current?.emit("asr.probe.support", JSONObject().put("which", which).put("error", error))
+                    recognizer.destroy()
+                }
+            })
+        }
+        try { check("default", SpeechRecognizer.createSpeechRecognizer(this)) } catch (e: Exception) {
+            DeviceBridge.current?.emit("asr.probe.support", JSONObject().put("which", "default").put("error", "create: ${e.message}"))
+        }
+        try {
+            if (SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
+                check("ondevice", SpeechRecognizer.createOnDeviceSpeechRecognizer(this))
+            }
+        } catch (e: Exception) {
+            DeviceBridge.current?.emit("asr.probe.support", JSONObject().put("which", "ondevice").put("error", "create: ${e.message}"))
+        }
+    }
+
     // Gate-triggered session: the monitor record hands the microphone to
     // a plain direct-mic recogniser session (the design that has always
     // worked on this device). The record is only stopped, not released,
