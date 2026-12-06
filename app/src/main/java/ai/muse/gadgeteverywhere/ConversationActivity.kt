@@ -55,7 +55,7 @@ class ConversationActivity : Activity(), RecognitionListener {
     private lateinit var transcript: TextView
     private lateinit var toggle: android.widget.ImageButton
     private lateinit var toggleLabel: TextView
-    private lateinit var wave: LiveWaveView
+    private lateinit var bars: LevelBarsView
     private val thread = HandlerThread("muse-conversation-camera")
     private lateinit var worker: Handler
     private val main = Handler(Looper.getMainLooper())
@@ -208,18 +208,18 @@ class ConversationActivity : Activity(), RecognitionListener {
             main.postDelayed(this, 200L)
         }
     }
-    // Drives the Gemini Live-style waveform: the level comes from the mic
-    // pipeline, the mode from who is talking right now.
-    private val waveUi = object : Runnable {
+    // Drives the flat Material-style level bars: the level comes from
+    // the mic pipeline, the state from who is talking right now.
+    private val levelUi = object : Runnable {
         override fun run() {
             if (!conversationOn) return
-            wave.setLevel(liveRms / 900.0)
+            bars.setLevel(liveRms / 900.0)
             val speaking = try { DeviceBridge.current?.media?.isSpeechActive() == true } catch (_: Exception) { false }
-            wave.mode = when {
-                speaking -> LiveWaveView.Mode.SPEAKING
-                sessionActive -> LiveWaveView.Mode.USER
-                System.currentTimeMillis() - lastSentAtMs < 25_000L -> LiveWaveView.Mode.THINKING
-                else -> LiveWaveView.Mode.IDLE
+            bars.state = when {
+                speaking -> LevelBarsView.State.SPEAKING
+                sessionActive -> LevelBarsView.State.LISTENING
+                System.currentTimeMillis() - lastSentAtMs < 25_000L -> LevelBarsView.State.THINKING
+                else -> LevelBarsView.State.IDLE
             }
             main.postDelayed(this, 120L)
         }
@@ -352,7 +352,7 @@ class ConversationActivity : Activity(), RecognitionListener {
         worker = Handler(thread.looper)
         // Gemini Live-style layout: pure black (which the XR compositor
         // can treat as transparent), an empty centre, and a bottom stack
-        // of live captions, one small status line, the luminous waveform,
+        // of live captions, one small status line, flat level bars,
         // and one large circular control with a label - the shipped
         // Live arrangement. The camera has no preview any more: it feeds
         // the pre-capture buffer through an ImageReader behind the
@@ -381,15 +381,19 @@ class ConversationActivity : Activity(), RecognitionListener {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
         stack.addView(status)
-        wave = LiveWaveView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (150 * density).toInt())
+        bars = LevelBarsView(this).apply {
+            layoutParams = LinearLayout.LayoutParams((56 * density).toInt(), (40 * density).toInt()).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = (10 * density).toInt()
+                bottomMargin = (2 * density).toInt()
+            }
         }
-        stack.addView(wave)
+        stack.addView(bars)
         toggle = android.widget.ImageButton(this).apply {
             setImageResource(R.drawable.ic_mic)
             setBackgroundResource(R.drawable.bg_circle_accent)
-            val size = (64 * density).toInt()
-            val pad = (16 * density).toInt()
+            val size = (72 * density).toInt()
+            val pad = (18 * density).toInt()
             layoutParams = LinearLayout.LayoutParams(size, size).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
                 topMargin = (8 * density).toInt()
@@ -437,15 +441,15 @@ class ConversationActivity : Activity(), RecognitionListener {
         livePeak = 0.0
         main.removeCallbacks(fastGuard)
         main.post(fastGuard)
-        main.removeCallbacks(waveUi)
-        main.post(waveUi)
+        main.removeCallbacks(levelUi)
+        main.post(levelUi)
         startListening()
     }
     private fun stopConversation() {
         conversationOn = false
         main.removeCallbacks(fastGuard)
-        main.removeCallbacks(waveUi)
-        wave.mode = LiveWaveView.Mode.OFF
+        main.removeCallbacks(levelUi)
+        bars.state = LevelBarsView.State.OFF
         stopGate()
         sessionActive = false
         abandonFocus()
@@ -1017,7 +1021,12 @@ class ConversationActivity : Activity(), RecognitionListener {
             val rescued = lastPartialText.isNotBlank()
             logSession(if (rescued) "error_rescued" else "error", error, rescued)
             val partial = lastPartialText
-            status.text = getString(R.string.voice_error, error)
+            // NO_MATCH / SPEECH_TIMEOUT just mean nobody spoke - a
+            // normal state in a continuous conversation, not a failure
+            // worth printing. Only genuine errors change the status.
+            if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                status.text = getString(R.string.voice_error, error)
+            }
             endDirectSession()
             if (rescued && conversationOn) sendTranscript(partial)
             return
@@ -1025,7 +1034,9 @@ class ConversationActivity : Activity(), RecognitionListener {
         // A client error caused by the echo guard's own cancel is not a
         // failure: the guard restarts listening when TTS goes idle.
         if (guardCancelling && error == SpeechRecognizer.ERROR_CLIENT) { guardCancelling = false; return }
-        status.text = getString(R.string.voice_error, error)
+        if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+            status.text = getString(R.string.voice_error, error)
+        }
         if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || error == SpeechRecognizer.ERROR_CLIENT) stopConversation()
         else scheduleRestart(800L)
     }
