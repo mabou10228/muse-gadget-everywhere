@@ -50,6 +50,16 @@ object PreCaptureBuffer {
         }
     }
 
+    /** Keep an already-encoded JPEG frame (e.g. straight from a camera
+     *  ImageReader) as the latest frame. */
+    fun offerJpeg(bytes: ByteArray) {
+        if (bytes.isEmpty()) return
+        synchronized(lock) {
+            latestJpeg = bytes
+            updatedAtMs = System.currentTimeMillis()
+        }
+    }
+
     /** The latest buffered frame as a JPEG byte array, or null if none yet. */
     fun captureCurrentFrameAsJpeg(): ByteArray? = synchronized(lock) { latestJpeg?.copyOf() }
 

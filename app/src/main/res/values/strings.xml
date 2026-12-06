@@ -202,6 +202,8 @@
     <string name="conversation_help"></string>
     <string name="conversation_start">会話を開始</string>
     <string name="conversation_stop">会話を停止</string>
+    <string name="conversation_start_label">開始</string>
+    <string name="conversation_stop_label">終了</string>
     <string name="advanced_tools">高度な／開発者向けツールを表示</string>
     <string name="precapture_use">プリキャプチャした画像を使う</string>
 </resources>

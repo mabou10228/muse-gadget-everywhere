@@ -5,13 +5,16 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.SurfaceTexture
+import android.graphics.Color
+import android.graphics.ImageFormat
+import android.graphics.drawable.ColorDrawable
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.ImageReader
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
@@ -21,18 +24,19 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.view.Surface
-import android.view.TextureView
+import android.view.Gravity
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONObject
 
 /**
- * One screen for talking with Muse: the camera preview runs and feeds
- * [PreCaptureBuffer] while the voice loop listens on the same screen, so
- * the user no longer has to choose between seeing and speaking.
+ * One screen for talking with Muse: the camera feeds
+ * [PreCaptureBuffer] invisibly (no preview) while the voice loop listens
+ * on the same screen, so the user no longer has to choose between seeing
+ * and speaking.
  *
  * Conversation mode is deliberately button-light: one Start/Stop button.
  * While it is on, recognition restarts by itself after every result or
@@ -46,36 +50,22 @@ import org.json.JSONObject
  * XREAL AURA), and no microphone source is set by this file.
  */
 @Suppress("DEPRECATION")
-class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, RecognitionListener {
-    private lateinit var preview: TextureView
+class ConversationActivity : Activity(), RecognitionListener {
     private lateinit var status: TextView
     private lateinit var transcript: TextView
     private lateinit var toggle: android.widget.ImageButton
+    private lateinit var toggleLabel: TextView
+    private lateinit var wave: LiveWaveView
     private val thread = HandlerThread("muse-conversation-camera")
     private lateinit var worker: Handler
     private val main = Handler(Looper.getMainLooper())
     private var camera: CameraDevice? = null
     private var session: CameraCaptureSession? = null
-    private var surface: Surface? = null
+    private var imageReader: ImageReader? = null
     private var opening = false
     @Volatile private var active = false
     @Volatile private var generation = 0
-    private var lastPreCaptureMs = 0L
-    private val preCaptureLoop = object : Runnable {
-        override fun run() {
-            if (!active) return
-            val now = System.currentTimeMillis()
-            if (camera != null && preview.isAvailable && now - lastPreCaptureMs >= 200L) {
-                lastPreCaptureMs = now
-                try {
-                    preview.getBitmap(PreCaptureBuffer.WIDTH, PreCaptureBuffer.HEIGHT)?.let { frame ->
-                        try { PreCaptureBuffer.store(frame) } finally { frame.recycle() }
-                    }
-                } catch (_: Exception) { /* preview not ready yet */ }
-            }
-            main.postDelayed(this, 200L)
-        }
-    }
+    @Volatile private var lastFrameMs = 0L
     private var recognizer: SpeechRecognizer? = null
     private var listening = false
     private var conversationOn = false
@@ -215,13 +205,20 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
             main.postDelayed(this, 200L)
         }
     }
-    private lateinit var debugLabel: android.widget.TextView
-    private val debugUi = object : Runnable {
+    // Drives the Gemini Live-style waveform: the level comes from the mic
+    // pipeline, the mode from who is talking right now.
+    private val waveUi = object : Runnable {
         override fun run() {
             if (!conversationOn) return
-            val on = if (useGate()) pipeState == PipeState.PLAYBACK else bargeMonitorRunning
-            debugLabel.text = "BargeIn: " + (if (on) "ON" else "OFF") + " / RMS: " + liveRms.toInt() + " / Peak: " + livePeak.toInt() + " / Dev: " + micDeviceLabel
-            main.postDelayed(this, 250L)
+            wave.setLevel(liveRms / 900.0)
+            val speaking = try { DeviceBridge.current?.media?.isSpeechActive() == true } catch (_: Exception) { false }
+            wave.mode = when {
+                speaking -> LiveWaveView.Mode.SPEAKING
+                sessionActive -> LiveWaveView.Mode.USER
+                System.currentTimeMillis() - lastSentAtMs < 25_000L -> LiveWaveView.Mode.THINKING
+                else -> LiveWaveView.Mode.IDLE
+            }
+            main.postDelayed(this, 120L)
         }
     }
     private val restartHandler = Handler(Looper.getMainLooper())
@@ -345,41 +342,68 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         thread.start()
         worker = Handler(thread.looper)
-        val (scroll, content) = Ui.screenFrame(this)
-        // Minimal, Gemini Live-style layout: camera view, live captions,
-        // one small status line, and the two controls. No title, no
-        // explanation text.
-        preview = TextureView(this).apply {
-            surfaceTextureListener = this@ConversationActivity
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (260 * resources.displayMetrics.density).toInt())
+        // Gemini Live-style layout: pure black (which the XR compositor
+        // can treat as transparent), an empty centre, and a bottom stack
+        // of live captions, one small status line, the luminous waveform,
+        // and one large circular control with a label - the shipped
+        // Live arrangement. The camera has no preview any more: it feeds
+        // the pre-capture buffer through an ImageReader behind the
+        // scenes, so snapshots and the scene memo keep working.
+        window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+        val density = resources.displayMetrics.density
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        val stack = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(Color.BLACK)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            )
+            setPadding((24 * density).toInt(), 0, (24 * density).toInt(), (20 * density).toInt())
         }
-        content.addView(preview)
-        transcript = Ui.bodyText(this, 18f)
-        content.addView(transcript)
-        status = Ui.bodyText(this)
-        content.addView(status)
-        debugLabel = Ui.bodyText(this, 11f)
-        debugLabel.setTextColor(getColor(R.color.ink_dim))
-        content.addView(debugLabel)
+        transcript = Ui.bodyText(this, 18f).apply {
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        stack.addView(transcript)
+        status = Ui.bodyText(this).apply {
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        stack.addView(status)
+        wave = LiveWaveView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (150 * density).toInt())
+        }
+        stack.addView(wave)
         toggle = android.widget.ImageButton(this).apply {
             setImageResource(R.drawable.ic_mic)
-            background = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.OVAL
-                setColor(getColor(R.color.accent))
-            }
-            val size = (84 * resources.displayMetrics.density).toInt()
-            val pad = (22 * resources.displayMetrics.density).toInt()
-            layoutParams = android.widget.LinearLayout.LayoutParams(size, size).apply {
-                gravity = android.view.Gravity.CENTER_HORIZONTAL
-                topMargin = (12 * resources.displayMetrics.density).toInt()
+            setBackgroundResource(R.drawable.bg_circle_accent)
+            val size = (64 * density).toInt()
+            val pad = (16 * density).toInt()
+            layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = (8 * density).toInt()
             }
             setPadding(pad, pad, pad, pad)
             scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
             contentDescription = getString(R.string.conversation_start)
             setOnClickListener { if (conversationOn) stopConversation() else startConversation() }
         }
-        content.addView(toggle)
-        setContentView(scroll)
+        stack.addView(toggle)
+        toggleLabel = Ui.bodyText(this, 12f).apply {
+            setTextColor(getColor(R.color.ink_dim))
+            gravity = Gravity.CENTER
+            setText(R.string.conversation_start_label)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = (4 * density).toInt()
+            }
+        }
+        stack.addView(toggleLabel)
+        root.addView(stack)
+        setContentView(root)
     }
 
     private fun startConversation() {
@@ -390,7 +414,10 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2); return
         }
         conversationOn = true
-        toggle.setImageResource(R.drawable.ic_stop)
+        toggle.setImageResource(R.drawable.ic_close)
+        toggle.setBackgroundResource(R.drawable.bg_circle_red)
+        toggle.contentDescription = getString(R.string.conversation_stop)
+        toggleLabel.setText(R.string.conversation_stop_label)
         if (camera == null) openCamera()
         main.removeCallbacks(ttsGuard)
         main.post(ttsGuard)
@@ -402,14 +429,15 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         livePeak = 0.0
         main.removeCallbacks(fastGuard)
         main.post(fastGuard)
-        main.removeCallbacks(debugUi)
-        main.post(debugUi)
+        main.removeCallbacks(waveUi)
+        main.post(waveUi)
         startListening()
     }
     private fun stopConversation() {
         conversationOn = false
         main.removeCallbacks(fastGuard)
-        main.removeCallbacks(debugUi)
+        main.removeCallbacks(waveUi)
+        wave.mode = LiveWaveView.Mode.OFF
         stopGate()
         sessionActive = false
         abandonFocus()
@@ -424,12 +452,15 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         recognizer?.cancel()
         listening = false
         toggle.setImageResource(R.drawable.ic_mic)
+        toggle.setBackgroundResource(R.drawable.bg_circle_accent)
+        toggle.contentDescription = getString(R.string.conversation_start)
+        toggleLabel.setText(R.string.conversation_start_label)
         status.text = ""
     }
 
     @SuppressLint("MissingPermission")
     private fun openCamera() {
-        if (!active || opening || camera != null || !preview.isAvailable) return
+        if (!active || opening || camera != null) return
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) { status.setText(R.string.camera_permission); return }
         val requestGeneration = ++generation
         try {
@@ -437,23 +468,38 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
             val id = manager.cameraIdList.firstOrNull { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_EXTERNAL }
                 ?: manager.cameraIdList.firstOrNull { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK }
                 ?: manager.cameraIdList.firstOrNull() ?: error("No camera")
-            val info = manager.getCameraCharacteristics(id)
-            val map = requireNotNull(info.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP))
-            val previewSize = map.getOutputSizes(SurfaceTexture::class.java).filter { it.width <= 1280 }.maxByOrNull { it.width * it.height }
-            previewSize?.let { preview.surfaceTexture?.setDefaultBufferSize(it.width, it.height) }
+            // No preview surface: frames arrive as JPEG images and feed
+            // the pre-capture buffer directly (throttled to ~5 fps, the
+            // rate the old preview sampling used).
+            val reader = ImageReader.newInstance(PreCaptureBuffer.WIDTH, PreCaptureBuffer.HEIGHT, ImageFormat.JPEG, 2)
+            imageReader = reader
+            reader.setOnImageAvailableListener({ r ->
+                val image = try { r.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
+                try {
+                    val now = System.currentTimeMillis()
+                    if (now - lastFrameMs >= 200L) {
+                        lastFrameMs = now
+                        val buffer = image.planes[0].buffer
+                        val bytes = ByteArray(buffer.remaining())
+                        buffer.get(bytes)
+                        PreCaptureBuffer.offerJpeg(bytes)
+                    }
+                } catch (_: Exception) { /* frame not usable */ } finally {
+                    image.close()
+                }
+            }, worker)
             opening = true
             manager.openCamera(id, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
                     if (requestGeneration == generation) opening = false
-                    if (!active || requestGeneration != generation || !preview.isAvailable) { device.close(); return }
+                    if (!active || requestGeneration != generation) { device.close(); return }
                     camera = device
-                    surface = Surface(preview.surfaceTexture)
-                    device.createCaptureSession(listOf(requireNotNull(surface)), object : CameraCaptureSession.StateCallback() {
+                    device.createCaptureSession(listOf(reader.surface), object : CameraCaptureSession.StateCallback() {
                         override fun onConfigured(value: CameraCaptureSession) {
                             if (!active || requestGeneration != generation || camera == null) { value.close(); return }
                             session = value
                             try {
-                                val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply { addTarget(requireNotNull(surface)) }
+                                val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply { addTarget(reader.surface) }
                                 value.setRepeatingRequest(request.build(), null, worker)
                             } catch (_: Exception) { runOnUiThread { status.setText(R.string.camera_failed) } }
                         }
@@ -469,7 +515,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         generation++
         session?.close(); session = null
         camera?.close(); camera = null
-        surface?.release(); surface = null
+        imageReader?.close(); imageReader = null
         opening = false
     }
 
@@ -687,10 +733,16 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
                             if (leakSamples == 4) leakBaseline = leakSum / 4.0
                             loudChunks = 0
                         } else {
-                            val trigger = maxOf(leakBaseline * 1.8, 350.0)
+                            // Tuned after field feedback (2026-12-06): the
+                            // trigger was too eager - nearby voices and
+                            // short noises stopped playback. Require a
+                            // clearly-above-leak level SUSTAINED for
+                            // ~0.4 s, which a deliberate interruption has
+                            // and ambient voices usually do not.
+                            val trigger = maxOf(leakBaseline * BARGE_TRIGGER_MULTIPLIER, BARGE_TRIGGER_FLOOR)
                             if (rms > trigger) {
                                 loudChunks++
-                                if (loudChunks >= BARGE_CONSECUTIVE_READS) { loudChunks = 0; main.post { interruptFromPipeline() } }
+                                if (loudChunks >= BARGE_SUSTAINED_CHUNKS) { loudChunks = 0; main.post { interruptFromPipeline() } }
                             } else loudChunks = 0
                         }
                     }
@@ -951,7 +1003,7 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
     override fun onBeginningOfSpeech() {
         lastCallbackMs = System.currentTimeMillis()
         pendingFramePath = null
-        // While backgrounded the preview is stopped and the buffered frame
+        // While backgrounded the camera is stopped and the buffered frame
         // no longer shows what the user sees: fall back to voice only.
         if (!backgrounded && PreCaptureBuffer.isFresh()) {
             pendingFramePath = PreCaptureBuffer.writeSnapshotToWorkspace(this)
@@ -978,8 +1030,6 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         super.onResume()
         active = true
         openCamera()
-        main.removeCallbacks(preCaptureLoop)
-        main.post(preCaptureLoop)
         // Opening this screen starts the conversation on its own; the
         // button is only needed to stop and to restart after a stop that
         // happened while this screen stayed in front.
@@ -992,23 +1042,18 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         // stays suspended until the screen is destroyed.
     }
     override fun onStop() {
-        // Background continuation: the camera and preview stop with the
+        // Background continuation: the camera stops with the
         // screen, but an ongoing conversation keeps its voice loop, echo
         // guard and watchdog running (the gadget foreground service keeps
         // the process alive). Speech snapshots are skipped while
         // backgrounded, so sends fall back to voice only.
         backgrounded = true
         active = false
-        main.removeCallbacks(preCaptureLoop)
         closeCamera()
         if (!conversationOn) stopConversation()
         super.onStop()
     }
     override fun onDestroy() { stopConversation(); recognizer?.destroy(); thread.quitSafely(); super.onDestroy() }
-    override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) { openCamera() }
-    override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {}
-    override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {}
-    override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean { closeCamera(); return true }
 
     companion object {
         // Barge-in tuning: RMS (of 32767) that counts as a deliberate
@@ -1018,6 +1063,9 @@ class ConversationActivity : Activity(), TextureView.SurfaceTextureListener, Rec
         private const val BARGE_RMS_TRIGGER = 1300.0
         private const val GATE_RMS_TRIGGER = 55.0
         private const val BARGE_CONSECUTIVE_READS = 3
+        private const val BARGE_TRIGGER_MULTIPLIER = 2.0
+        private const val BARGE_TRIGGER_FLOOR = 450.0
+        private const val BARGE_SUSTAINED_CHUNKS = 6
         // Standing instruction attached to every voice.text sent from
         // this screen, so replies suit live spoken conversation.
         private const val LIVE_VOICE_INSTRUCTION = "※Live音声対話モード：あなたはユーザーの優秀な秘書・アシスタントとして、丁寧で落ち着いた敬語で応答してください。音声で聞き取りやすいようマークダウン記号や箇条書きは使わず、原則として2〜3文以内で簡潔に要点を答えてください（ただしユーザーから詳細な説明や長い解説を求められた場合のみ、必要な分量をしっかり説明してください）。"
