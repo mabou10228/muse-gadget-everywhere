@@ -914,7 +914,23 @@ class ConversationActivity : Activity(), RecognitionListener {
     private val recentTurns = ArrayDeque<String>()
     private fun normalizeForEcho(s: String): String =
         s.replace(Regex("[\\s\\p{Punct}。、！？…「」]"), "")
+    // Local end phrases: the WHOLE utterance must be the phrase (plus a
+    // polite tail), so a sentence merely containing the words - "もういい
+    // 天気だね" - never ends the conversation.
+    private val endPhrase = Regex("^(もういい|終了|しゅうりょう|会話を?終了|終わり|おわり)(して|してください|します|する|だよ|です|よ|ね|かな|わ)*$")
+    private fun isEndPhrase(text: String): Boolean = endPhrase.matches(normalizeForEcho(text))
     private fun sendTranscript(text: String) {
+        // Local voice command: an end phrase stops the conversation on
+        // the spot (recognition off, any speech stopped, one short
+        // spoken confirmation) and is never forwarded.
+        if (isEndPhrase(text)) {
+            if (conversationOn) {
+                stopConversation()
+                LocalClient.execute(this, "speech.stop", JSONObject()) { }
+                LocalClient.execute(this, "speech.say", JSONObject().put("text", "終了します")) { }
+            }
+            return
+        }
         // Dedup: identical text within 15 s is a re-emitted result or a
         // repeat send, not a new utterance (observed in the field as
         // duplicate deliveries with different event ids).
