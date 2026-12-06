@@ -18,7 +18,7 @@ import kotlin.math.sin
  *
  *  - LISTENING: bars follow the live microphone level.
  *  - SPEAKING: bars run a self-animated speech rhythm while Muse talks.
- *  - THINKING: a slow wave travels across the bars.
+ *  - THINKING: a peak steps left to right across the bars and loops.
  *  - IDLE: bars rest low with a barely-there breathing motion.
  *  - OFF: bars sit at minimum in a dim outline tone.
  */
@@ -60,7 +60,18 @@ class LevelBarsView @JvmOverloads constructor(
                 State.OFF -> MIN_FRACTION
                 State.IDLE -> 0.16 + 0.03 * sin(t * 1.8 + i * 1.1)
                 State.LISTENING -> (0.14 + level * FACTORS[i] + level * 0.08 * sin(t * 7.0 + i * 1.3)).coerceIn(0.08, 1.0)
-                State.THINKING -> 0.20 + 0.28 * (0.5 + 0.5 * sin(t * 2.2 - i * 0.9))
+                State.THINKING -> {
+                    // Travelling peak: the tall bar steps left to right
+                    // and loops - the motion Google's own hardware uses
+                    // for "thinking". One bar per ~150 ms.
+                    val step = (t / 0.15).toInt() % (BAR_COUNT + 2)
+                    when (kotlin.math.abs(i - (step - 1))) {
+                        0 -> 1.0
+                        1 -> 0.6
+                        2 -> 0.3
+                        else -> 0.14
+                    }
+                }
                 State.SPEAKING -> (0.42 + 0.30 * sin(t * 6.0 + i * 1.1) + 0.18 * sin(t * 9.7 + i * 2.0)).coerceIn(0.1, 1.0)
             }
             heights[i] += (target - heights[i]) * 0.35
@@ -108,7 +119,7 @@ class LevelBarsView @JvmOverloads constructor(
         private val FACTORS = doubleArrayOf(0.55, 0.85, 1.0, 0.8, 0.5)
         private val COLOR_LISTENING = Color.rgb(0x6E, 0xB4, 0xFF)
         private val COLOR_SPEAKING = Color.rgb(0xB7, 0x9C, 0xFF)
-        private val COLOR_THINKING = Color.rgb(0x9B, 0xA0, 0xAE)
+        private val COLOR_THINKING = Color.rgb(0x7D, 0xD8, 0xB0)
         private val COLOR_OFF = Color.rgb(0x49, 0x45, 0x4F)
     }
 }

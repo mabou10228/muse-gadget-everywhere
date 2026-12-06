@@ -148,8 +148,17 @@ class ConversationActivity : Activity(), RecognitionListener {
                     val spoken = result.optJSONObject("payload")?.optString("text") ?: ""
                     if (spoken.isNotBlank()) { lastSpokenText = spoken; lastSpokenAtMs = System.currentTimeMillis() }
                 }
-                if (speakingNow && !echoGuarded) engageGuard()
-                else if (!speakingNow && echoGuarded) { releaseGuard(); if (!useGate() && !listening) startListening() }
+                // The reply becomes audible: the same-turn merge window
+                // for follow-up utterances closes here.
+                if (state == "speaking" && replyPending) replyStarted = true
+                // The echo guard engages only while audio is actually
+                // playing. While a reply is queued or synthesising,
+                // nothing can echo, so normal gate listening keeps
+                // running and the user can add a correction or a
+                // supplement (it joins the same turn - see sendTranscript).
+                val playingNow = state == "speaking"
+                if (playingNow && !echoGuarded) engageGuard()
+                else if (!playingNow && echoGuarded) { releaseGuard(); if (!useGate() && !listening) startListening() }
             }
             main.postDelayed(this, 500L)
         }
@@ -164,7 +173,14 @@ class ConversationActivity : Activity(), RecognitionListener {
         if (useGate()) {
             echoGuarded = true
             if (listening) { guardCancelling = true; recognizer?.cancel(); listening = false }
-            if (sessionActive) { sessionActive = false; unmuteBeeps(); abandonFocus() }
+            if (sessionActive) {
+                // Playback starting mid-utterance (the reply arrived
+                // while the user was adding something): rescue what was
+                // already said instead of dropping it.
+                val partial = lastPartialText
+                sessionActive = false; unmuteBeeps(); abandonFocus()
+                if (partial.isNotBlank()) main.post { if (conversationOn) sendTranscript(partial) }
+            }
             // The monitor record may be stopped for a session: bring it
             // back so PLAYBACK level monitoring has live audio.
             if (monitorPaused) resumeMonitor()
@@ -203,7 +219,7 @@ class ConversationActivity : Activity(), RecognitionListener {
     private val fastGuard = object : Runnable {
         override fun run() {
             if (!conversationOn) return
-            val active = try { DeviceBridge.current?.media?.isSpeechActive() == true } catch (_: Exception) { false }
+            val active = try { DeviceBridge.current?.media?.isSpeechPlaying() == true } catch (_: Exception) { false }
             if (active && !echoGuarded && System.currentTimeMillis() - lastInterruptMs > 800L) engageGuard()
             main.postDelayed(this, 200L)
         }
@@ -214,11 +230,13 @@ class ConversationActivity : Activity(), RecognitionListener {
         override fun run() {
             if (!conversationOn) return
             bars.setLevel(liveRms / 900.0)
-            val speaking = try { DeviceBridge.current?.media?.isSpeechActive() == true } catch (_: Exception) { false }
+            val media = try { DeviceBridge.current?.media } catch (_: Exception) { null }
+            val playing = media?.isSpeechPlaying() == true
+            val preparing = media?.isSpeechActive() == true && !playing
             bars.state = when {
-                speaking -> LevelBarsView.State.SPEAKING
+                playing -> LevelBarsView.State.SPEAKING
                 sessionActive -> LevelBarsView.State.LISTENING
-                System.currentTimeMillis() - lastSentAtMs < 25_000L -> LevelBarsView.State.THINKING
+                preparing || System.currentTimeMillis() - lastSentAtMs < 25_000L -> LevelBarsView.State.THINKING
                 else -> LevelBarsView.State.IDLE
             }
             main.postDelayed(this, 120L)
@@ -459,6 +477,8 @@ class ConversationActivity : Activity(), RecognitionListener {
         main.removeCallbacks(sceneSampler)
         stopBargeMonitor()
         echoGuarded = false
+        replyPending = false
+        replyStarted = false
         restartHandler.removeCallbacksAndMessages(null)
         unmuteBeeps()
         recognizer?.cancel()
@@ -838,9 +858,9 @@ class ConversationActivity : Activity(), RecognitionListener {
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2000L)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 6000L)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 10000L))
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 500L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L))
             sessionActive = true
             sessionReady = false
             sessionStartMs = System.currentTimeMillis()
@@ -895,9 +915,9 @@ class ConversationActivity : Activity(), RecognitionListener {
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2000L)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 6000L)
-                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 10000L))
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 500L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L))
             listening = true
             status.setText(R.string.voice_recording)
         } catch (_: Exception) { status.setText(R.string.voice_unavailable) }
@@ -911,6 +931,11 @@ class ConversationActivity : Activity(), RecognitionListener {
     private var lastSentAtMs = 0L
     private var lastTurnAtMs = 0L
     private var currentTurnId = ""
+    // Same-turn window: after a send, until the reply becomes audible,
+    // a follow-up utterance joins the same turn (the receiver reads the
+    // words themselves to tell a correction from a supplement).
+    @Volatile private var replyPending = false
+    @Volatile private var replyStarted = false
     private val recentTurns = ArrayDeque<String>()
     private fun normalizeForEcho(s: String): String =
         s.replace(Regex("[\\s\\p{Punct}。、！？…「」]"), "")
@@ -951,10 +976,14 @@ class ConversationActivity : Activity(), RecognitionListener {
         lastSentAtMs = now
         // Turn coalescing: a send within 2.5 s of the previous one is a
         // continuation of the same turn (the recogniser's restart gap
-        // can split one utterance into fragments); it carries the same
-        // turn_id and continuation=true so the receiver can merge them
-        // instead of treating each fragment as a separate message.
-        val continuation = lastTurnAtMs > 0L && now - lastTurnAtMs < 2_500L
+        // can split one utterance into fragments). The window extends
+        // while a reply is still pending: until the reply becomes
+        // audible (at most 60 s), a follow-up joins the same turn, so
+        // the user can correct or add to what they just said and the
+        // receiver reads it as one turn. It carries the same turn_id
+        // and continuation=true.
+        val pendingMerge = replyPending && !replyStarted && lastTurnAtMs > 0L && now - lastTurnAtMs < 60_000L
+        val continuation = pendingMerge || (lastTurnAtMs > 0L && now - lastTurnAtMs < 2_500L)
         if (!continuation) currentTurnId = java.util.UUID.randomUUID().toString()
         lastTurnAtMs = now
         // Smart vision: attach the paired frame only when the utterance
@@ -976,12 +1005,10 @@ class ConversationActivity : Activity(), RecognitionListener {
                 .apply { if (wantsImage) lastFramePath?.let { put("image_path", it) }; SceneMemo.current()?.let { put("scene", it) } })
             .put("notify", true).put("ttl_s", 300)) { }
         status.text = if (wantsImage) "ミューズに送信しました（画像つき）: $text" else "ミューズに送信しました: $text"
-        // Thinking cue: if no reply has started within a moment, the
-        // device itself plays a short cached Nanami filler so the wait
-        // does not feel like a dead connection.
-        main.postDelayed({
-            LocalClient.execute(this, "speech.filler", JSONObject()) { }
-        }, 1200L)
+        // No spoken filler any more: the wait is shown on screen by the
+        // bars' thinking state (a peak travelling left to right).
+        replyPending = true
+        replyStarted = false
     }
     override fun onResults(results: Bundle) {
         listening = false

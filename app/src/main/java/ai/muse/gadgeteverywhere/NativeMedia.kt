@@ -35,6 +35,8 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
     @Volatile private var speechReady = false
     @Volatile private var speechState = "initializing"
     fun isSpeechActive(): Boolean = speechState == "speaking" || speechState == "queued" || speechState == "synthesizing"
+    /** True only while audio is actually coming out (not queued/synthesising). */
+    fun isSpeechPlaying(): Boolean = speechState == "speaking"
     @Volatile private var speechJob = ""
     @Volatile private var speechText = ""
     // Edge TTS (online, ja-JP-NanamiNeural by default): synthesis runs on
