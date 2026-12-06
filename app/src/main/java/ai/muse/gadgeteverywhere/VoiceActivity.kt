@@ -46,6 +46,9 @@ class VoiceActivity : Activity(), RecognitionListener {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        // Heal any stream mute a previous process left behind: stream
+        // mute is system-wide and survives the process that set it.
+        unmuteBeeps()
         val (scroll, content) = Ui.screenFrame(this)
         content.addView(Ui.twoToneTitle(this, getString(R.string.voice_title), "", 28f))
         content.addView(Ui.bodyText(this).apply { text = getString(R.string.voice_help) })

@@ -373,6 +373,9 @@ class ConversationActivity : Activity(), RecognitionListener {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        // Heal any stream mute a previous process left behind (see
+        // forceUnmuteAllStreams) before anything can mute again.
+        forceUnmuteAllStreams()
         // The conversation screen must not let the device sleep: camera
         // and microphone would stop with it.
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -592,6 +595,19 @@ class ConversationActivity : Activity(), RecognitionListener {
                 .put("music", audioManager.getStreamVolume(AudioManager.STREAM_MUSIC))
                 .put("music_max", audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)))
         } catch (_: Exception) { }
+    }
+    // Recovery sweep: stream mute is a system-wide flag that outlives
+    // this process. If the app was killed or uninstalled while the
+    // beep streams were muted, the device keeps them muted (the home
+    // and system sounds ride STREAM_SYSTEM) and the beepsMuted flag in
+    // a fresh process reads false, so the guarded unmute would no-op.
+    // Bypass the flag and unmute every beep stream unconditionally.
+    private fun forceUnmuteAllStreams() {
+        if (Build.VERSION.SDK_INT < 23) return
+        beepsMuted = false
+        for (stream in BEEP_STREAMS) {
+            try { audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0) } catch (_: Exception) { }
+        }
     }
     private var focusRequest: android.media.AudioFocusRequest? = null
     private fun requestFocus() {
@@ -1153,7 +1169,7 @@ class ConversationActivity : Activity(), RecognitionListener {
         if (!conversationOn) stopConversation()
         super.onStop()
     }
-    override fun onDestroy() { stopConversation(); recognizer?.destroy(); thread.quitSafely(); super.onDestroy() }
+    override fun onDestroy() { stopConversation(); forceUnmuteAllStreams(); recognizer?.destroy(); thread.quitSafely(); super.onDestroy() }
 
     companion object {
         // Barge-in tuning: RMS (of 32767) that counts as a deliberate
