@@ -204,6 +204,9 @@
     <string name="conversation_stop">会話を停止</string>
     <string name="conversation_start_label">開始</string>
     <string name="conversation_stop_label">終了</string>
+    <string name="mode_shallow">浅い</string>
+    <string name="mode_auto">自動</string>
+    <string name="mode_deep">深い</string>
     <string name="advanced_tools">高度な／開発者向けツールを表示</string>
     <string name="precapture_use">プリキャプチャした画像を使う</string>
 </resources>

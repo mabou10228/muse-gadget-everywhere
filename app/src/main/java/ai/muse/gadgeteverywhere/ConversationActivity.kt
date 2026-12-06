@@ -420,6 +420,32 @@ class ConversationActivity : Activity(), RecognitionListener {
             }
         }
         stack.addView(bars)
+        // Reply-depth selector: three flat segments in one tonal row.
+        // The choice persists and rides along with every voice.text.
+        replyMode = getSharedPreferences("conversation", MODE_PRIVATE).getString("reply_mode", "auto") ?: "auto"
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setBackgroundResource(R.drawable.bg_mode_row)
+            val pad = (4 * density).toInt()
+            setPadding(pad, pad, pad, pad)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = (10 * density).toInt()
+            }
+        }
+        for ((key, labelRes) in listOf("shallow" to R.string.mode_shallow, "auto" to R.string.mode_auto, "deep" to R.string.mode_deep)) {
+            val btn = Ui.bodyText(this, 14f).apply {
+                setText(labelRes)
+                gravity = Gravity.CENTER
+                setPadding((16 * density).toInt(), (6 * density).toInt(), (16 * density).toInt(), (6 * density).toInt())
+                setOnClickListener { setReplyMode(key) }
+            }
+            modeButtons[key] = btn
+            modeRow.addView(btn)
+        }
+        stack.addView(modeRow)
+        refreshModeButtons()
         toggle = android.widget.ImageButton(this).apply {
             setImageResource(R.drawable.ic_mic)
             setBackgroundResource(R.drawable.bg_circle_accent)
@@ -494,6 +520,7 @@ class ConversationActivity : Activity(), RecognitionListener {
         replyStarted = false
         replyIdlePolls = 0
         restartHandler.removeCallbacksAndMessages(null)
+        main.removeCallbacks(beepUnmuteRunnable)
         unmuteBeeps()
         recognizer?.cancel()
         listening = false
@@ -568,8 +595,9 @@ class ConversationActivity : Activity(), RecognitionListener {
     private val audioManager by lazy { getSystemService(AUDIO_SERVICE) as AudioManager }
     // The recogniser's start/end beeps do not ride STREAM_MUSIC on this
     // device (muting only music changed nothing in the field), so mute
-    // every stream a system beep could use. This only happens while
-    // listening, when Muse is not speaking, and is undone on results.
+    // every stream a system beep could use - but only in the short
+    // windows around the beeps themselves (see muteForStartBeep /
+    // muteForEndBeep), never for a whole session.
     @Volatile private var beepsMuted = false
     private fun setBeepsMuted(muted: Boolean) {
         if (Build.VERSION.SDK_INT < 23) return
@@ -652,6 +680,27 @@ class ConversationActivity : Activity(), RecognitionListener {
     }
     private fun muteBeeps() = setBeepsMuted(true)
     private fun unmuteBeeps() = setBeepsMuted(false)
+    // Short-window beep muting (structural change, 2026-12-06): the
+    // streams used to stay muted for the WHOLE session, and with gate
+    // sessions cycling every few seconds in silence the device sat
+    // muted almost permanently - the user's volume buttons appeared
+    // dead and the level jumped when a mute released. The beeps only
+    // sound at two instants: right when a session starts and right
+    // when it ends. So mute pre-emptively just before startListening
+    // and again at end-of-speech, and auto-unmute after a few hundred
+    // milliseconds. Muted time per utterance drops to about a second,
+    // never during playback and never while just waiting.
+    private val beepUnmuteRunnable = Runnable { unmuteBeeps() }
+    private fun muteForStartBeep() {
+        muteBeeps()
+        main.removeCallbacks(beepUnmuteRunnable)
+        main.postDelayed(beepUnmuteRunnable, 600L)
+    }
+    private fun muteForEndBeep() {
+        muteBeeps()
+        main.removeCallbacks(beepUnmuteRunnable)
+        main.postDelayed(beepUnmuteRunnable, 500L)
+    }
 
 
     // ---- Voice gate (VAD trigger + direct-mic sessions) ----
@@ -677,6 +726,14 @@ class ConversationActivity : Activity(), RecognitionListener {
     @Volatile private var pipeState = PipeState.MONITOR
     @Volatile private var liveRms = 0.0
     @Volatile private var livePeak = 0.0
+    // Ambient noise floor tracked while monitoring (see the MONITOR
+    // branch of the mic pipeline); 0 = not measured yet.
+    @Volatile private var noiseFloorRms = 0.0
+    private fun gateTriggerRms(): Double {
+        val floor = noiseFloorRms
+        if (floor <= 0.0) return GATE_RMS_TRIGGER
+        return (floor * 3.0).coerceIn(GATE_TRIGGER_MIN, GATE_TRIGGER_MAX)
+    }
     @Volatile private var micSourceLabel = ""
     @Volatile private var micDeviceLabel = "?"
     private var aec: android.media.audiofx.AcousticEchoCanceler? = null
@@ -780,10 +837,22 @@ class ConversationActivity : Activity(), RecognitionListener {
                 when (pipeState) {
                     PipeState.MONITOR -> {
                         ringAppend(chunk, n)
-                        if (rms > GATE_RMS_TRIGGER) {
+                        // Dynamic gate trigger: the fixed 55 RMS
+                        // threshold sat barely above this room's
+                        // ambient floor (~26), so silence kept
+                        // starting sessions that died as ERROR_NO_MATCH
+                        // every ~5 s (and cycled the beep mute with
+                        // them). Track the ambient floor from quiet
+                        // chunks and trigger at 3x the floor, clamped
+                        // so normal speech (200-600) always passes.
+                        if (rms > gateTriggerRms()) {
                             loudChunks++
                             if (loudChunks >= 2) { loudChunks = 0; main.post { startDirectSession() } }
-                        } else loudChunks = 0
+                        } else {
+                            loudChunks = 0
+                            noiseFloorRms = if (noiseFloorRms <= 0.0) rms
+                                else noiseFloorRms * 0.95 + rms * 0.05
+                        }
                     }
                     PipeState.PLAYBACK -> {
                         ringAppend(chunk, n)
@@ -861,6 +930,8 @@ class ConversationActivity : Activity(), RecognitionListener {
             .put("error", error)
             .put("has_text", hasText)
             .put("release_mode", useReleaseMode)
+            .put("gate_trigger", gateTriggerRms().toInt())
+            .put("noise_floor", noiseFloorRms.toInt())
             .put("duration_ms", if (sessionStartMs > 0L) System.currentTimeMillis() - sessionStartMs else -1L))
     }
     // Gate-triggered session: the monitor record hands the microphone to
@@ -879,7 +950,7 @@ class ConversationActivity : Activity(), RecognitionListener {
             recognizer?.destroy()
             recognizer = SpeechRecognizer.createSpeechRecognizer(this)
             recognizer?.setRecognitionListener(this)
-            muteBeeps()
+            muteForStartBeep()
             requestFocus()
             recognizer?.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -936,7 +1007,7 @@ class ConversationActivity : Activity(), RecognitionListener {
             recognizer?.destroy()
             recognizer = SpeechRecognizer.createSpeechRecognizer(this)
             recognizer?.setRecognitionListener(this)
-            muteBeeps()
+            muteForStartBeep()
             requestFocus()
             recognizer?.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -964,6 +1035,27 @@ class ConversationActivity : Activity(), RecognitionListener {
     @Volatile private var replyPending = false
     @Volatile private var replyStarted = false
     @Volatile private var replyIdlePolls = 0
+    // Reply-depth mode chosen on the conversation screen: "shallow"
+    // (fast, light), "auto" (the receiver judges per request), or
+    // "deep" (slow, thorough). Sent with every voice.text.
+    @Volatile private var replyMode = "auto"
+    private val modeButtons = mutableMapOf<String, android.widget.TextView>()
+    private fun setReplyMode(mode: String) {
+        replyMode = mode
+        getSharedPreferences("conversation", MODE_PRIVATE).edit().putString("reply_mode", mode).apply()
+        refreshModeButtons()
+    }
+    private fun refreshModeButtons() {
+        for ((key, btn) in modeButtons) {
+            if (key == replyMode) {
+                btn.setBackgroundResource(R.drawable.bg_mode_selected)
+                btn.setTextColor(getColor(R.color.accent_ink))
+            } else {
+                btn.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                btn.setTextColor(getColor(R.color.ink_dim))
+            }
+        }
+    }
     private val recentTurns = ArrayDeque<String>()
     private fun normalizeForEcho(s: String): String =
         s.replace(Regex("[\\s\\p{Punct}。、！？…「」]"), "")
@@ -1024,9 +1116,19 @@ class ConversationActivity : Activity(), RecognitionListener {
         recentTurns.forEach { history.put(it) }
         recentTurns.addLast(text)
         while (recentTurns.size > HISTORY_WINDOW) recentTurns.removeFirst()
+        // Reply-depth mode: the instruction follows the mode chosen on
+        // screen, and the mode itself is sent as its own field so the
+        // receiving side can see it at a glance. "auto" adds nothing -
+        // the receiver judges the needed depth per request.
+        val modeContext = when (replyMode) {
+            "shallow" -> LIVE_VOICE_INSTRUCTION + "今回は浅いモードです：速さ優先で、考え込みすぎず、短く簡潔に答えてください。"
+            "deep" -> LIVE_VOICE_INSTRUCTION + "今回は深いモードです：速さより深さ優先で、しっかり考えて、必要なら長く詳しく答えてください。"
+            else -> LIVE_VOICE_INSTRUCTION
+        }
         LocalClient.execute(this, "events.emit", JSONObject()
             .put("type", "voice.text").put("data", JSONObject().put("text", text)
-                .put("context", LIVE_VOICE_INSTRUCTION)
+                .put("context", modeContext)
+                .put("mode", replyMode)
                 .put("history", history)
                 .put("session_window", HISTORY_WINDOW)
                 .put("turn_id", currentTurnId).put("continuation", continuation)
@@ -1045,7 +1147,7 @@ class ConversationActivity : Activity(), RecognitionListener {
     override fun onResults(results: Bundle) {
         listening = false
         lastCallbackMs = System.currentTimeMillis()
-        unmuteBeeps()
+        muteForEndBeep()
         abandonFocus()
         var text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
         if (sessionActive) {
@@ -1081,7 +1183,7 @@ class ConversationActivity : Activity(), RecognitionListener {
         if (ignoreNextError && error == SpeechRecognizer.ERROR_CLIENT) { ignoreNextError = false; unmuteBeeps(); return }
         listening = false
         lastCallbackMs = System.currentTimeMillis()
-        unmuteBeeps()
+        muteForEndBeep()
         abandonFocus()
         if (sessionActive) {
             // Gate session ended in error: rescue the latest partial as
@@ -1131,7 +1233,7 @@ class ConversationActivity : Activity(), RecognitionListener {
     }
     override fun onRmsChanged(rms: Float) {}
     override fun onBufferReceived(buffer: ByteArray?) {}
-    override fun onEndOfSpeech() {}
+    override fun onEndOfSpeech() { muteForEndBeep() }
     override fun onEvent(type: Int, params: Bundle?) {}
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
@@ -1178,6 +1280,8 @@ class ConversationActivity : Activity(), RecognitionListener {
         // may adjust these after real-device tests.
         private const val BARGE_RMS_TRIGGER = 1300.0
         private const val GATE_RMS_TRIGGER = 55.0
+        private const val GATE_TRIGGER_MIN = 80.0
+        private const val GATE_TRIGGER_MAX = 220.0
         private const val BARGE_CONSECUTIVE_READS = 3
         private const val BARGE_TRIGGER_MULTIPLIER = 1.7
         private const val BARGE_TRIGGER_FLOOR = 400.0

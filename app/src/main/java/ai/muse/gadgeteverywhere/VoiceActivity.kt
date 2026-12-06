@@ -110,6 +110,15 @@ class VoiceActivity : Activity(), RecognitionListener {
     }
     private fun muteBeeps() = setBeepsMuted(true)
     private fun unmuteBeeps() = setBeepsMuted(false)
+    // Bound every mute to a short window (see ConversationActivity):
+    // even if the unmute callback that normally ends the window is
+    // late or never comes, the streams come back within 800 ms.
+    private var beepMuteGen = 0
+    private fun muteBeepsBriefly() {
+        muteBeeps()
+        val gen = ++beepMuteGen
+        restartHandler.postDelayed({ if (gen == beepMuteGen) unmuteBeeps() }, 800L)
+    }
     private var lastSentText = ""
     private var lastSentAtMs = 0L
     private fun sendTranscript(auto: Boolean) {
@@ -142,7 +151,7 @@ class VoiceActivity : Activity(), RecognitionListener {
             recognizer = if (offline.isChecked && Build.VERSION.SDK_INT >= 31) SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
                          else SpeechRecognizer.createSpeechRecognizer(this)
             recognizer?.setRecognitionListener(this)
-            muteBeeps()
+            muteBeepsBriefly()
             recognizer?.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
@@ -210,9 +219,9 @@ class VoiceActivity : Activity(), RecognitionListener {
     override fun onRmsChanged(rms: Float) {}
     override fun onBufferReceived(buffer: ByteArray?) {}
     override fun onEndOfSpeech() {
-        // Mute again so the end-of-speech beep stays silent; onResults /
-        // onError unmute before anything needs to be heard.
-        muteBeeps()
+        // Mute again so the end-of-speech beep stays silent; the mute
+        // is time-bounded, and onResults / onError unmute as well.
+        muteBeepsBriefly()
     }
     override fun onEvent(type: Int, params: Bundle?) {}
     override fun onStop() { loopEnabled = false; restartHandler.removeCallbacksAndMessages(null); unmuteBeeps(); recognizer?.cancel(); listening = false; super.onStop() }
