@@ -142,10 +142,30 @@ class ConversationActivity : Activity(), RecognitionListener {
             // close the pipe and let the service finalise: onResults
             // then delivers through the normal path, and the watchdog
             // stays as the fallback if no result comes.
+            // Shallow mode trades accuracy for speed at every step:
+            // the stability window is shorter (0.9 s), and the stable
+            // partial itself is sent as the utterance instead of
+            // waiting for the service to finalise after the pipe
+            // closes (that finalise cost 0.3-0.9 s per turn in the
+            // field logs). The session's own result still arrives and
+            // is swallowed via feedFastSent.
+            val stableMs = if (replyMode == "shallow") 900L else 1200L
             if (sessionActive && sessionIsFeed && !echoGuarded && feedQueue != null &&
                 sessionSpeechBegan && lastPartialText.isNotBlank() &&
-                System.currentTimeMillis() - lastPartialAtMs > 1200L) {
-                closeFeed()
+                System.currentTimeMillis() - lastPartialAtMs > stableMs) {
+                if (replyMode == "shallow") {
+                    val text = lastPartialText
+                    feedFastSent = true
+                    closeFeed()
+                    logSession("shallow_fast", -1, true)
+                    // Mirror onResults: hand this utterance's paired
+                    // frame over before the send reads it.
+                    lastFramePath = pendingFramePath
+                    pendingFramePath = null
+                    if (conversationOn) sendTranscript(text)
+                } else {
+                    closeFeed()
+                }
             }
             // A ready session with no callback for a long stretch is
             // stuck: rescue whatever partial text exists and move on.
@@ -153,7 +173,10 @@ class ConversationActivity : Activity(), RecognitionListener {
                 ignoreNextError = true
                 recognizer?.cancel()
                 unmuteBeeps(); abandonFocus()
-                val rescued = lastPartialText.isNotBlank()
+                // A shallow fast-sent utterance must not be sent twice
+                // when its session's callback never arrives.
+                val rescued = lastPartialText.isNotBlank() && !feedFastSent
+                feedFastSent = false
                 logSession(if (rescued) "timeout_rescued" else "timeout", -1, rescued)
                 val partial = lastPartialText
                 endDirectSession()
@@ -754,6 +777,9 @@ class ConversationActivity : Activity(), RecognitionListener {
     // is cancelled and the streams come straight back.
     @Volatile private var sessionSpeechBegan = false
     @Volatile private var sessionIsFeed = false
+    // Shallow fast path: the stable partial was already sent as the
+    // utterance; the session's own late result/error is swallowed.
+    @Volatile private var feedFastSent = false
     @Volatile private var beepSessionGen = 0
     private fun watchForSilentSessionEnd() {
         if (asrEngine() == "feed") return // no mute machinery in feed mode
@@ -1218,6 +1244,7 @@ class ConversationActivity : Activity(), RecognitionListener {
                 .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L))
             sessionActive = true
             sessionIsFeed = true
+            feedFastSent = false
             sessionSpeechBegan = false
             sessionReady = false
             sessionStartMs = System.currentTimeMillis()
@@ -1439,7 +1466,7 @@ class ConversationActivity : Activity(), RecognitionListener {
         // deep and personal (grounded in the user's own tastes and
         // records) when the topic touches them.
         val modeContext = when (replyMode) {
-            "shallow" -> LIVE_VOICE_INSTRUCTION + "今回は浅いモードです：速さ優先で、考え込みすぎず、短く簡潔に答えてください。"
+            "shallow" -> LIVE_VOICE_INSTRUCTION + "今回は浅いモードです：速さ最優先です。考え込まず、知っている範囲で即答し、原則1文で短く答えてください。調べ物や長い説明が必要な話では無理に答えず、深いモードを勧めてください。"
             "deep" -> LIVE_VOICE_INSTRUCTION + "今回は深いモードです：速さより深さ優先で、しっかり考えて、必要なら長く詳しく答えてください。その際、大澤個人の好み・記録・これまでの文脈を踏まえ、一般的なおすすめや一般論ではなく、彼個人に合わせて考えて答えてください。"
             "auto" -> LIVE_VOICE_INSTRUCTION + "今回は自動モードです：短く済む話は短く答えてください。大澤の好みや記録が関わる話では、速さよりも、彼の個人情報を踏まえて深くパーソナルに考えることを優先してください。どちらにするかの判断はあなたに任せます。"
             else -> LIVE_VOICE_INSTRUCTION
@@ -1468,6 +1495,13 @@ class ConversationActivity : Activity(), RecognitionListener {
         lastCallbackMs = System.currentTimeMillis()
         muteForEndBeep()
         abandonFocus()
+        if (feedFastSent) {
+            // The shallow fast path already sent this utterance from
+            // the stable partial; the finalised result is a duplicate.
+            feedFastSent = false
+            if (sessionActive) endDirectSession() else scheduleRestart()
+            return
+        }
         var text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
         if (sessionActive) {
             var outcome = "results"
@@ -1532,6 +1566,15 @@ class ConversationActivity : Activity(), RecognitionListener {
 
     override fun onError(error: Int) {
         if (ignoreNextError && error == SpeechRecognizer.ERROR_CLIENT) { ignoreNextError = false; unmuteBeeps(); return }
+        if (feedFastSent) {
+            // The shallow fast path already sent this utterance; the
+            // dying session's error is expected, not a failure.
+            feedFastSent = false
+            listening = false
+            lastCallbackMs = System.currentTimeMillis()
+            if (sessionActive) { logSession("shallow_fast", error, true); endDirectSession() }
+            return
+        }
         listening = false
         lastCallbackMs = System.currentTimeMillis()
         muteForEndBeep()
