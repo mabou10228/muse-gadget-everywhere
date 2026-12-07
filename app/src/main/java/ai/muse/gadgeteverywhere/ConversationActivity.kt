@@ -578,6 +578,20 @@ class ConversationActivity : Activity(), RecognitionListener {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2); return
         }
+        if (!pipelineHeld) {
+            if (!pipelineOwner.compareAndSet(null, pipelineToken)) {
+                // Another instance still owns the pipeline (the
+                // recreation handover releases it within moments):
+                // wait and retry a few times instead of doubling it.
+                if (pipelineWaitAttempts < 15) {
+                    pipelineWaitAttempts++
+                    main.postDelayed({ if (!isDestroyed && !conversationOn) startConversation() }, 400L)
+                }
+                return
+            }
+            pipelineHeld = true
+            pipelineWaitAttempts = 0
+        }
         conversationOn = true
         probeAsrSupport()
         toggle.setImageResource(R.drawable.ic_close)
@@ -601,6 +615,10 @@ class ConversationActivity : Activity(), RecognitionListener {
     }
     private fun stopConversation() {
         conversationOn = false
+        if (pipelineHeld) {
+            pipelineHeld = false
+            if (pipelineOwner.get() === pipelineToken) pipelineOwner.set(null)
+        }
         try { DeviceBridge.current?.media?.duckMedia(false) } catch (_: Exception) { }
         mediaDuckedByGate = false
         main.removeCallbacks(fastGuard)
@@ -859,6 +877,10 @@ class ConversationActivity : Activity(), RecognitionListener {
     // fast guard (main thread) owns the duck transitions.
     @Volatile private var lastSpeechOnsetMs = 0L
     private var mediaDuckedByGate = false
+    // Single-pipeline lock (see the companion's pipelineOwner).
+    private val pipelineToken = Any()
+    private var pipelineHeld = false
+    private var pipelineWaitAttempts = 0
     @Volatile private var liveRms = 0.0
     @Volatile private var livePeak = 0.0
     // Ambient noise floor tracked while monitoring (see the MONITOR
@@ -1758,6 +1780,16 @@ class ConversationActivity : Activity(), RecognitionListener {
     override fun onDestroy() { stopConversation(); forceUnmuteAllStreams(); recognizer?.destroy(); thread.quitSafely(); super.onDestroy() }
 
     companion object {
+        // Process-wide owner of the conversation pipeline. This screen
+        // keeps its voice loop running in the background by design, so
+        // a second instance of the screen (a relaunch, a recreation)
+        // must never start a second pipeline: two pipelines hear the
+        // same speech, recognise it twice with different decodes, and
+        // send every utterance twice (field logs, 2026-12-07: paired
+        // sessions and paired voice.text for every utterance). The
+        // manifest also declares singleTask; this lock is the safety
+        // net for the recreation handover.
+        private val pipelineOwner = java.util.concurrent.atomic.AtomicReference<Any?>(null)
         // Barge-in tuning: RMS (of 32767) that counts as a deliberate
         // voice over the speaker playback, and how many consecutive
         // 1024-sample reads (~64 ms each) it must persist. Field tuning

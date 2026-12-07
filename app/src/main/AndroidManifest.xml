@@ -81,7 +81,7 @@
         <activity android:name=".DisplayActivity" android:exported="false" android:launchMode="singleTop" />
         <activity android:name=".VoiceActivity" android:exported="false" />
         <activity android:name=".CameraActivity" android:exported="false" />
-        <activity android:name=".ConversationActivity" android:exported="false" />
+        <activity android:name=".ConversationActivity" android:exported="false" android:launchMode="singleTask" />
         <service
             android:name=".GadgetService"
             android:exported="false"
