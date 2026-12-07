@@ -59,7 +59,6 @@ class ConversationActivity : Activity(), RecognitionListener {
     private lateinit var toggle: android.widget.ImageButton
     private lateinit var toggleLabel: TextView
     private lateinit var bars: LevelBarsView
-    private lateinit var orb: PresenceOrbView
     private val thread = HandlerThread("muse-conversation-camera")
     private lateinit var worker: Handler
     private val main = Handler(Looper.getMainLooper())
@@ -261,15 +260,6 @@ class ConversationActivity : Activity(), RecognitionListener {
                 sessionActive -> LevelBarsView.State.LISTENING
                 preparing || (replyPending && !replyStarted) -> LevelBarsView.State.THINKING
                 else -> LevelBarsView.State.IDLE
-            }
-            // The presence orb mirrors the same truth, so a long
-            // background wait reads as "working", not as a hang.
-            orb.setLevel(liveRms / 900.0)
-            orb.state = when (bars.state) {
-                LevelBarsView.State.SPEAKING -> PresenceOrbView.State.SPEAKING
-                LevelBarsView.State.LISTENING -> PresenceOrbView.State.LISTENING
-                LevelBarsView.State.THINKING -> PresenceOrbView.State.THINKING
-                else -> PresenceOrbView.State.IDLE
             }
             main.postDelayed(this, 120L)
         }
@@ -493,21 +483,8 @@ class ConversationActivity : Activity(), RecognitionListener {
             }
         }
         stack.addView(toggleLabel)
-        // Presence orb in the upper area, which is otherwise empty in
-        // the small window size this screen is mostly used at. Sized
-        // from the real window once laid out.
-        orb = PresenceOrbView(this)
-        root.addView(orb)
         root.addView(stack)
         setContentView(root)
-        root.post {
-            val size = minOf((root.width * 0.46).toInt(), (root.height * 0.36).toInt())
-            if (size > 0) {
-                orb.layoutParams = FrameLayout.LayoutParams(size, size, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-                    topMargin = (root.height * 0.07).toInt()
-                }
-            }
-        }
     }
 
     private fun startConversation() {
@@ -543,7 +520,6 @@ class ConversationActivity : Activity(), RecognitionListener {
         main.removeCallbacks(fastGuard)
         main.removeCallbacks(levelUi)
         bars.state = LevelBarsView.State.OFF
-        orb.state = PresenceOrbView.State.OFF
         stopGate()
         sessionActive = false
         abandonFocus()
