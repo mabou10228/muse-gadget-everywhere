@@ -126,6 +126,7 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
     }
 
     fun play(params: JSONObject): JSONObject {
+        duckMedia(false)
         val urls = mutableListOf(params.getString("url"))
         val queue = params.optJSONArray("queue") ?: JSONArray()
         require(queue.length() <= 50) { "queue limit is 50" }
@@ -167,6 +168,8 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
             "volume" -> {
                 val value = params.getDouble("value")
                 require(value.isFinite() && value in 0.0..1.0) { "volume must be 0..1" }
+                // An explicit level wins over a conversation duck.
+                mediaDucked = false
                 player.volume = value.toFloat()
             }
             else -> error("unknown media action")
@@ -447,6 +450,20 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
         .put("engine", if (speechEngine.isNotEmpty()) speechEngine else tts?.defaultEngine ?: JSONObject.NULL)
         .put("voice", if (speechVoice.isNotEmpty()) speechVoice else tts?.voice?.name ?: JSONObject.NULL)
         .put("language", tts?.voice?.locale?.toLanguageTag() ?: JSONObject.NULL)
+    }
+
+    // Music ducking for conversation: there is no AEC on this device,
+    // so music playing through the speaker reaches the microphone at
+    // nearly full level and masks the user's voice (sessions fail to
+    // start, or the recogniser hears mostly music). While he is
+    // talking to Muse the media player drops to a fraction and
+    // comes back afterwards.
+    @Volatile private var mediaDucked = false
+    fun isMediaPlaying(): Boolean = try { player.isPlaying } catch (_: Exception) { false }
+    fun duckMedia(duck: Boolean) {
+        if (mediaDucked == duck) return
+        mediaDucked = duck
+        try { player.volume = if (duck) 0.15f else 1.0f } catch (_: Exception) { }
     }
 
     // Barge-in ducking: while the user starts talking over a reply,

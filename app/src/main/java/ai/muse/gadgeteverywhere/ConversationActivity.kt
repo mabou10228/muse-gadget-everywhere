@@ -313,6 +313,20 @@ class ConversationActivity : Activity(), RecognitionListener {
             }
             val active = try { DeviceBridge.current?.media?.isSpeechPlaying() == true } catch (_: Exception) { false }
             if (active && !echoGuarded && System.currentTimeMillis() - lastInterruptMs > 800L) engageGuard()
+            // Music ducking: while music plays and the user is in a
+            // session (or the gate just heard speech onset), drop the
+            // music so his voice is what the recogniser mostly gets.
+            val media = DeviceBridge.current?.media
+            if (media != null) {
+                val wantDuck = try {
+                    media.isMediaPlaying() &&
+                        (sessionActive || System.currentTimeMillis() - lastSpeechOnsetMs < 1500L)
+                } catch (_: Exception) { false }
+                if (wantDuck != mediaDuckedByGate) {
+                    mediaDuckedByGate = wantDuck
+                    try { media.duckMedia(wantDuck) } catch (_: Exception) { }
+                }
+            }
             main.postDelayed(this, 200L)
         }
     }
@@ -587,6 +601,8 @@ class ConversationActivity : Activity(), RecognitionListener {
     }
     private fun stopConversation() {
         conversationOn = false
+        try { DeviceBridge.current?.media?.duckMedia(false) } catch (_: Exception) { }
+        mediaDuckedByGate = false
         main.removeCallbacks(fastGuard)
         main.removeCallbacks(levelUi)
         bars.state = LevelBarsView.State.OFF
@@ -839,6 +855,10 @@ class ConversationActivity : Activity(), RecognitionListener {
     // then falls back to the level-only logic.
     private var vadGate: VadGate? = null
     @Volatile private var vadPeak = 0f
+    // Music ducking state: the mic loop stamps speech onsets, the
+    // fast guard (main thread) owns the duck transitions.
+    @Volatile private var lastSpeechOnsetMs = 0L
+    private var mediaDuckedByGate = false
     @Volatile private var liveRms = 0.0
     @Volatile private var livePeak = 0.0
     // Ambient noise floor tracked while monitoring (see the MONITOR
@@ -993,14 +1013,19 @@ class ConversationActivity : Activity(), RecognitionListener {
                         // chunks and trigger at 3x the floor, clamped
                         // so normal speech (200-600) always passes.
                         if (rms > gateTriggerRms() && isSpeech) {
+                            lastSpeechOnsetMs = System.currentTimeMillis()
                             loudChunks++
                             if (loudChunks >= 2) { loudChunks = 0; main.post { startDirectSession() } }
                         } else {
                             loudChunks = 0
                             // Speech-shaped quiet sound is not ambient
                             // floor either; only true non-speech feeds
-                            // the floor estimate.
-                            if (vadGate == null || vadProb < 0.5f) {
+                            // the floor estimate. Music is not floor
+                            // either: letting the estimate learn music
+                            // would hold the trigger above the user's
+                            // voice for as long as it plays.
+                            val mediaPlaying = try { DeviceBridge.current?.media?.isMediaPlaying() == true } catch (_: Exception) { false }
+                            if ((vadGate == null || vadProb < 0.5f) && !mediaPlaying) {
                                 noiseFloorRms = if (noiseFloorRms <= 0.0) rms
                                     else noiseFloorRms * 0.95 + rms * 0.05
                             }
