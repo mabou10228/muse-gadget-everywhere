@@ -1027,7 +1027,8 @@ class ConversationActivity : Activity(), RecognitionListener {
             when (asrEngine()) {
                 "hatch" -> SpeechRecognizer.createSpeechRecognizer(this,
                     android.content.ComponentName("com.facebook.aura", "com.facebook.aura.assist.HatchRecognitionService"))
-                "ondevice" -> SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+                "ondevice" -> if (android.os.Build.VERSION.SDK_INT >= 31) SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+                    else SpeechRecognizer.createSpeechRecognizer(this)
                 else -> SpeechRecognizer.createSpeechRecognizer(this)
             }
         } catch (e: Exception) {
