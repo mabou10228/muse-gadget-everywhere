@@ -149,7 +149,20 @@ class ConversationActivity : Activity(), RecognitionListener {
             // closes (that finalise cost 0.3-0.9 s per turn in the
             // field logs). The session's own result still arrives and
             // is swallowed via feedFastSent.
-            val stableMs = if (replyMode == "shallow") 900L else 1200L
+            // Semantic endpointing (rule-based): when the partial
+            // already ends in a sentence-final shape, the speaker is
+            // almost certainly done, so the stability window shrinks
+            // further (shallow 0.45 s, auto 0.6 s). Deep mode keeps
+            // its full window - it trades speed for depth by design.
+            // A premature send is still covered by the continuation
+            // merge on the receiving side.
+            val finalShape = looksSentenceFinal(lastPartialText)
+            val stableMs = when {
+                replyMode == "shallow" && finalShape -> 450L
+                replyMode == "shallow" -> 900L
+                replyMode == "auto" && finalShape -> 600L
+                else -> 1200L
+            }
             if (sessionActive && sessionIsFeed && !echoGuarded && feedQueue != null &&
                 sessionSpeechBegan && lastPartialText.isNotBlank() &&
                 System.currentTimeMillis() - lastPartialAtMs > stableMs) {
@@ -1400,6 +1413,24 @@ class ConversationActivity : Activity(), RecognitionListener {
         }
     }
     private val recentTurns = ArrayDeque<String>()
+    /** Cheap sentence-final test for semantic endpointing: terminal
+     * punctuation, or a polite/final verb or particle ending. Only
+     * the tail of the current partial is judged, so a mid-sentence
+     * ending can still false-fire; the continuation merge absorbs
+     * that case. */
+    private fun looksSentenceFinal(text: String): Boolean {
+        val t = text.trim()
+        if (t.length < 4) return false
+        if (t.endsWith("。") || t.endsWith("！") || t.endsWith("？") ||
+            t.endsWith("!") || t.endsWith("?")) return true
+        val endings = listOf(
+            "です", "ます", "でした", "ました", "ですか", "ますか",
+            "ください", "だよ", "だね", "よね", "かな", "だった",
+            "じゃない", "ない", "たい", "ですよ", "ますよ",
+            "ましたか", "でしたか", "でしょう", "ましょう")
+        return endings.any { t.endsWith(it) }
+    }
+
     private fun normalizeForEcho(s: String): String =
         s.replace(Regex("[\\s\\p{Punct}。、！？…「」]"), "")
     // Local end phrases: the WHOLE utterance must be the phrase (plus a
@@ -1455,8 +1486,12 @@ class ConversationActivity : Activity(), RecognitionListener {
         val wantsImage = VISUAL_KEYWORDS.any { text.contains(it) }
         // Sliding window: carry the recent user turns (up to 8) with each
         // send so the receiving side can bound the live context.
+        // Shallow mode runs on a diet (last 3 turns): less context to
+        // read means the reply starts sooner, and shallow answers are
+        // meant to be self-contained anyway.
         val history = org.json.JSONArray()
-        recentTurns.forEach { history.put(it) }
+        val histTurns = if (replyMode == "shallow") recentTurns.takeLast(3) else recentTurns.toList()
+        histTurns.forEach { history.put(it) }
         recentTurns.addLast(text)
         while (recentTurns.size > HISTORY_WINDOW) recentTurns.removeFirst()
         // Reply-depth mode: the instruction follows the mode chosen on
@@ -1476,7 +1511,7 @@ class ConversationActivity : Activity(), RecognitionListener {
                 .put("context", modeContext)
                 .put("mode", replyMode)
                 .put("history", history)
-                .put("session_window", HISTORY_WINDOW)
+                .put("session_window", if (replyMode == "shallow") 3 else HISTORY_WINDOW)
                 .put("turn_id", currentTurnId).put("continuation", continuation)
                 .apply { if (wantsImage) lastFramePath?.let { put("image_path", it) }; SceneMemo.current()?.let { put("scene", it) } })
             .put("notify", true).put("ttl_s", 300)) { }

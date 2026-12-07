@@ -180,6 +180,7 @@ class DeviceBridge(context: Context) {
         "media.control" -> media.control(params)
         "media.status" -> media.status()
         "speech.say" -> media.speak(params)
+        "speech.prepare" -> media.prepareSpeech(params)
         "speech.filler" -> media.speakFiller()
         "speech.status" -> media.speechStatus()
         "speech.stop" -> media.stopSpeech()

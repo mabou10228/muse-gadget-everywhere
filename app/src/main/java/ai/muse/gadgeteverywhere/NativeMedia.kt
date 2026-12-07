@@ -274,12 +274,16 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
             try {
                 Startup.ensurePython(context)
                 val module = Python.getInstance().getModule("androidtv.edge_tts_engine")
-                for ((index, chunk) in chunks.withIndex()) {
+                for (chunk in chunks) {
                     if (speechJob != job) return@execute
-                    val relative = "speech/edge-$job-$index.mp3"
+                    // Synthesis cache: a chunk whose audio already
+                    // exists (a stock reply, or a predicted reply warmed
+                    // by speech.prepare) skips synthesis entirely, so
+                    // playback starts almost at once.
+                    val relative = cacheRelativePath(voice, chunk)
                     val file = DeviceBridge.workspaceFile(context, relative)
                     file.parentFile?.mkdirs()
-                    module.callAttr("synthesize", chunk, voice, file.absolutePath)
+                    if (!file.isFile) module.callAttr("synthesize", chunk, voice, file.absolutePath)
                     val first = !started
                     started = true
                     mainHandler.post {
@@ -324,6 +328,68 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
         speechJob = UUID.randomUUID().toString()
         speechState = "queued"
         require(tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, speechJob) == TextToSpeech.SUCCESS) { "TTS rejected the utterance" }
+    }
+
+    /** Workspace-relative cache path for one synthesised chunk. The
+     * cache is keyed by voice + chunk text, so identical sentences
+     * (stock replies, predicted replies) are synthesised only once. */
+    private fun cacheRelativePath(voice: String, chunk: String): String {
+        val digest = java.security.MessageDigest.getInstance("MD5")
+            .digest("$voice\n$chunk".toByteArray(Charsets.UTF_8))
+        val hex = digest.joinToString("") { "%02x".format(it) }
+        return "speech/cache-$hex.mp3"
+    }
+
+    private fun pruneSpeechCache() {
+        try {
+            val dir = DeviceBridge.workspaceFile(context, "speech")
+            val files = dir.listFiles { f -> f.name.startsWith("cache-") } ?: return
+            if (files.size <= 200) return
+            files.sortedBy { it.lastModified() }.take(files.size - 200).forEach { it.delete() }
+        } catch (_: Exception) { }
+    }
+
+    /**
+     * Warm the synthesis cache for a text without playing anything:
+     * a predicted reply can be synthesised while the user is still
+     * talking, so when the prediction hits, speech.say finds every
+     * chunk cached and playback starts almost at once. A miss costs
+     * only the wasted synthesis. Synthesis runs on the speech
+     * executor in the background; this call returns immediately.
+     */
+    fun prepareSpeech(params: JSONObject): JSONObject {
+        val text = params.getString("text")
+        require(text.isNotBlank() && text.length <= TextToSpeech.getMaxSpeechInputLength()) { "speech text is empty or too long" }
+        val locale = Locale.forLanguageTag(params.optString("language", Locale.getDefault().toLanguageTag()))
+        val voiceParam = params.optString("voice", "")
+        val edgeEnabled = AppSettings.read(context).optBoolean("edge_tts", true)
+        val edgeVoice = when {
+            voiceParam.isNotEmpty() -> voiceParam
+            locale.language == "ja" -> EDGE_DEFAULT_VOICE
+            else -> ""
+        }
+        if (!edgeEnabled || edgeVoice.isEmpty()) {
+            return JSONObject().put("prepared", false).put("reason", "edge_tts_unavailable")
+        }
+        val chunks = splitSentences(text)
+        speechExecutor.execute {
+            try {
+                Startup.ensurePython(context)
+                val module = Python.getInstance().getModule("androidtv.edge_tts_engine")
+                for (chunk in chunks) {
+                    val target = DeviceBridge.workspaceFile(context, cacheRelativePath(edgeVoice, chunk))
+                    target.parentFile?.mkdirs()
+                    if (target.isFile) continue
+                    // Synthesise to a temp name and rename, so a
+                    // concurrent speech.say never reads a half file.
+                    val tmp = DeviceBridge.workspaceFile(context, cacheRelativePath(edgeVoice, chunk) + ".tmp")
+                    module.callAttr("synthesize", chunk, edgeVoice, tmp.absolutePath)
+                    tmp.renameTo(target)
+                }
+                pruneSpeechCache()
+            } catch (_: Exception) { }
+        }
+        return JSONObject().put("prepared", true).put("chunks", chunks.size).put("voice", edgeVoice)
     }
 
     /**
