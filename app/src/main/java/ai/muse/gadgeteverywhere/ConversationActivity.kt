@@ -264,6 +264,7 @@ class ConversationActivity : Activity(), RecognitionListener {
             bargePeakRms = 0.0
             bargeTriggered = false
             bargeMaxRun = 0
+            vadPeak = 0f
             bargeTriggerUsed = 0.0
             leakBaseline = 0.0
             leakSamples = 0
@@ -284,7 +285,7 @@ class ConversationActivity : Activity(), RecognitionListener {
             if (pipeState == PipeState.PLAYBACK) {
                 if (bargePeakRms > 0.0 && !bargeTriggered) {
                     DeviceBridge.current?.emit("barge.debug", JSONObject().put("peak_rms", bargePeakRms.toInt()).put("source", micSourceLabel).put("triggered", false)
-                        .put("baseline", leakBaseline.toInt()).put("trigger", bargeTriggerUsed.toInt()).put("max_run", bargeMaxRun))
+                        .put("baseline", leakBaseline.toInt()).put("trigger", bargeTriggerUsed.toInt()).put("max_run", bargeMaxRun).put("vad_peak", vadPeak))
                 }
                 // If the feed session survived playback, the pipeline
                 // goes back to streaming to it; otherwise plain monitor.
@@ -833,6 +834,11 @@ class ConversationActivity : Activity(), RecognitionListener {
     private var micThread: Thread? = null
     private enum class PipeState { MONITOR, PLAYBACK, FEED }
     @Volatile private var pipeState = PipeState.MONITOR
+    // Learned VAD gate (Silero): created on the mic thread, used only
+    // there. Null when the model cannot load - every gate decision
+    // then falls back to the level-only logic.
+    private var vadGate: VadGate? = null
+    @Volatile private var vadPeak = 0f
     @Volatile private var liveRms = 0.0
     @Volatile private var livePeak = 0.0
     // Ambient noise floor tracked while monitoring (see the MONITOR
@@ -929,7 +935,8 @@ class ConversationActivity : Activity(), RecognitionListener {
                 return@thread
             }
             micRecord = record
-            DeviceBridge.current?.emit("mic.debug", JSONObject().put("source", micSourceLabel).put("device", micDeviceLabel).put("aec", aec != null))
+            vadGate = VadGate.create(this@ConversationActivity)
+            DeviceBridge.current?.emit("mic.debug", JSONObject().put("source", micSourceLabel).put("device", micDeviceLabel).put("aec", aec != null).put("vad", vadGate != null))
             try { record.startRecording() } catch (_: Exception) { return@thread }
             val chunk = ByteArray(2048) // 1024 samples = 64 ms
             var loudChunks = 0
@@ -940,6 +947,7 @@ class ConversationActivity : Activity(), RecognitionListener {
             var ducked = false
             var duckAtMs = 0L
             var duckLoudTotal = 0
+            var lastPipeState = pipeState
             while (gateActive && gen == gateGeneration) {
                 if (monitorPaused) { try { Thread.sleep(30) } catch (_: Exception) { }; continue }
                 val n = try { record.read(chunk, 0, chunk.size) } catch (_: Exception) { -1 }
@@ -950,6 +958,19 @@ class ConversationActivity : Activity(), RecognitionListener {
                 val rms = kotlin.math.sqrt(sum / (n / 2))
                 liveRms = rms
                 if (rms > livePeak) livePeak = rms
+                // Learned VAD gate: Silero judges whether the sound
+                // is speech at all, which loudness cannot do (a
+                // throat-clear or a clink is as loud as a word, and
+                // used to open sessions and duck replies). The model
+                // state resets whenever the pipeline changes role, so
+                // stale context never leaks across a boundary. When
+                // the model is unavailable, isSpeech stays true and
+                // the level logic below runs exactly as before.
+                if (pipeState != lastPipeState) { vadGate?.reset(); lastPipeState = pipeState }
+                val vadProb = if (vadGate != null && pipeState != PipeState.FEED)
+                    vadGate!!.probability(chunk, n) else 0f
+                if (pipeState == PipeState.PLAYBACK && vadProb > vadPeak) vadPeak = vadProb
+                val isSpeech = vadGate == null || vadProb >= 0.5f
                 when (pipeState) {
                     PipeState.FEED -> {
                         // Feed mode: the recogniser is not holding the
@@ -971,13 +992,18 @@ class ConversationActivity : Activity(), RecognitionListener {
                         // them). Track the ambient floor from quiet
                         // chunks and trigger at 3x the floor, clamped
                         // so normal speech (200-600) always passes.
-                        if (rms > gateTriggerRms()) {
+                        if (rms > gateTriggerRms() && isSpeech) {
                             loudChunks++
                             if (loudChunks >= 2) { loudChunks = 0; main.post { startDirectSession() } }
                         } else {
                             loudChunks = 0
-                            noiseFloorRms = if (noiseFloorRms <= 0.0) rms
-                                else noiseFloorRms * 0.95 + rms * 0.05
+                            // Speech-shaped quiet sound is not ambient
+                            // floor either; only true non-speech feeds
+                            // the floor estimate.
+                            if (vadGate == null || vadProb < 0.5f) {
+                                noiseFloorRms = if (noiseFloorRms <= 0.0) rms
+                                    else noiseFloorRms * 0.95 + rms * 0.05
+                            }
                         }
                     }
                     PipeState.PLAYBACK -> {
@@ -1022,7 +1048,7 @@ class ConversationActivity : Activity(), RecognitionListener {
                             windowRms[slot] = rms
                             windowIdx++
                             if (windowCount < windowRms.size) windowCount++
-                            if (rms > trigger) {
+                            if (rms > trigger && isSpeech) {
                                 loudChunks++
                                 if (loudChunks > bargeMaxRun) bargeMaxRun = loudChunks
                             } else loudChunks = 0
@@ -1037,7 +1063,7 @@ class ConversationActivity : Activity(), RecognitionListener {
                                 DeviceBridge.current?.emit("barge.duck", JSONObject().put("trigger", trigger.toInt()))
                                 main.post { try { DeviceBridge.current?.media?.duckSpeech(true) } catch (_: Exception) { } }
                             }
-                            if (ducked && rms > trigger) duckLoudTotal++
+                            if (ducked && rms > trigger && isSpeech) duckLoudTotal++
                             if (ducked && loudChunks == 0 && System.currentTimeMillis() - duckAtMs > 700L) {
                                 ducked = false; duckLoudTotal = 0
                                 main.post { try { DeviceBridge.current?.media?.duckSpeech(false) } catch (_: Exception) { } }

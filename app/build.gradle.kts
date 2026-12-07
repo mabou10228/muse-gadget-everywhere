@@ -65,6 +65,33 @@ android {
     }
 }
 
+// Silero VAD model: a 2.2 MB binary that cannot live in this repo's
+// text-based file flow, so it is fetched at build time into a
+// generated assets dir (pinned by size check). The app degrades to
+// level-only gating if the asset is somehow absent at runtime.
+val vadModelDir = layout.buildDirectory.dir("generated/vadAssets")
+val fetchVadModel = tasks.register("fetchVadModel") {
+    val out = vadModelDir.get().file("silero_vad.onnx").asFile
+    outputs.file(out)
+    doLast {
+        if (!out.isFile || out.length() < 1_000_000L) {
+            out.parentFile.mkdirs()
+            val url = java.net.URL("https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx")
+            url.openStream().use { input -> out.outputStream().use { input.copyTo(it) } }
+        }
+        check(out.length() in 1_000_000L..4_000_000L) { "silero_vad.onnx size looks wrong: ${out.length()}" }
+    }
+}
+android {
+    sourceSets {
+        getByName("main") { assets.srcDir(vadModelDir) }
+    }
+}
+tasks.named("preBuild") { dependsOn(fetchVadModel) }
+tasks.configureEach {
+    if (name.startsWith("merge") && name.endsWith("Assets")) dependsOn(fetchVadModel)
+}
+
 chaquopy {
     defaultConfig {
         // Build machine must have this exact Python (Chaquopy looks for
@@ -93,6 +120,7 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-dash:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
     implementation("androidx.media3:media3-session:1.5.1")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
     implementation("com.google.mlkit:image-labeling:17.0.9")
