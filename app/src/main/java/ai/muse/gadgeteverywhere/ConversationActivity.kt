@@ -232,6 +232,15 @@ class ConversationActivity : Activity(), RecognitionListener {
     private val fastGuard = object : Runnable {
         override fun run() {
             if (!conversationOn) return
+            // Playback takes priority over beep suppression: a session
+            // that started while the reply was being synthesised can
+            // leave a beep-mute window hanging over the first fraction
+            // of the reply, clipping its opening. The moment speech is
+            // active (synthesising, queued or speaking), drop any mute.
+            if (beepsMuted && try { DeviceBridge.current?.media?.isSpeechActive() == true } catch (_: Exception) { false }) {
+                main.removeCallbacks(beepUnmuteRunnable)
+                unmuteBeeps()
+            }
             val active = try { DeviceBridge.current?.media?.isSpeechPlaying() == true } catch (_: Exception) { false }
             if (active && !echoGuarded && System.currentTimeMillis() - lastInterruptMs > 800L) engageGuard()
             main.postDelayed(this, 200L)
@@ -695,7 +704,9 @@ class ConversationActivity : Activity(), RecognitionListener {
     // milliseconds. Muted time per utterance drops to about a second,
     // never during playback and never while just waiting.
     private val beepUnmuteRunnable = Runnable { unmuteBeeps() }
+    private fun speechBusy(): Boolean = try { DeviceBridge.current?.media?.isSpeechActive() == true } catch (_: Exception) { false }
     private fun muteForStartBeep() {
+        if (speechBusy()) return
         muteBeeps()
         main.removeCallbacks(beepUnmuteRunnable)
         main.postDelayed(beepUnmuteRunnable, 600L)
@@ -714,10 +725,11 @@ class ConversationActivity : Activity(), RecognitionListener {
         val gen = ++beepSessionGen
         main.postDelayed({
             if (gen == beepSessionGen && conversationOn && (sessionActive || listening) &&
-                !sessionSpeechBegan && lastPartialText.isBlank()) muteBeeps()
+                !sessionSpeechBegan && lastPartialText.isBlank() && !speechBusy()) muteBeeps()
         }, 4000L)
     }
     private fun muteForEndBeep() {
+        if (speechBusy()) return
         muteBeeps()
         main.removeCallbacks(beepUnmuteRunnable)
         main.postDelayed(beepUnmuteRunnable, 500L)
