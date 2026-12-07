@@ -1227,11 +1227,14 @@ class ConversationActivity : Activity(), RecognitionListener {
         while (recentTurns.size > HISTORY_WINDOW) recentTurns.removeFirst()
         // Reply-depth mode: the instruction follows the mode chosen on
         // screen, and the mode itself is sent as its own field so the
-        // receiving side can see it at a glance. "auto" adds nothing -
-        // the receiver judges the needed depth per request.
+        // receiving side can see it at a glance. "auto" tells the
+        // receiver to judge per request: short when short suffices,
+        // deep and personal (grounded in the user's own tastes and
+        // records) when the topic touches them.
         val modeContext = when (replyMode) {
             "shallow" -> LIVE_VOICE_INSTRUCTION + "今回は浅いモードです：速さ優先で、考え込みすぎず、短く簡潔に答えてください。"
-            "deep" -> LIVE_VOICE_INSTRUCTION + "今回は深いモードです：速さより深さ優先で、しっかり考えて、必要なら長く詳しく答えてください。"
+            "deep" -> LIVE_VOICE_INSTRUCTION + "今回は深いモードです：速さより深さ優先で、しっかり考えて、必要なら長く詳しく答えてください。その際、大澤個人の好み・記録・これまでの文脈を踏まえ、一般的なおすすめや一般論ではなく、彼個人に合わせて考えて答えてください。"
+            "auto" -> LIVE_VOICE_INSTRUCTION + "今回は自動モードです：短く済む話は短く答えてください。大澤の好みや記録が関わる話では、速さよりも、彼の個人情報を踏まえて深くパーソナルに考えることを優先してください。どちらにするかの判断はあなたに任せます。"
             else -> LIVE_VOICE_INSTRUCTION
         }
         LocalClient.execute(this, "events.emit", JSONObject()
