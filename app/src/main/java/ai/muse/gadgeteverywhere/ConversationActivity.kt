@@ -730,6 +730,7 @@ class ConversationActivity : Activity(), RecognitionListener {
     private val beepUnmuteRunnable = Runnable { unmuteBeeps() }
     private fun speechBusy(): Boolean = try { DeviceBridge.current?.media?.isSpeechActive() == true } catch (_: Exception) { false }
     private fun muteForStartBeep() {
+        if (asrEngine() == "feed") return // feed mode is the no-mute experiment itself
         if (speechBusy()) return
         muteBeeps()
         main.removeCallbacks(beepUnmuteRunnable)
@@ -745,6 +746,7 @@ class ConversationActivity : Activity(), RecognitionListener {
     @Volatile private var sessionSpeechBegan = false
     @Volatile private var beepSessionGen = 0
     private fun watchForSilentSessionEnd() {
+        if (asrEngine() == "feed") return // no mute machinery in feed mode
         sessionSpeechBegan = false
         val gen = ++beepSessionGen
         main.postDelayed({
@@ -753,6 +755,7 @@ class ConversationActivity : Activity(), RecognitionListener {
         }, 4000L)
     }
     private fun muteForEndBeep() {
+        if (asrEngine() == "feed") return // feed mode is the no-mute experiment itself
         if (speechBusy()) return
         muteBeeps()
         main.removeCallbacks(beepUnmuteRunnable)
@@ -779,7 +782,7 @@ class ConversationActivity : Activity(), RecognitionListener {
     private var ignoreNextError = false
     private var micRecord: AudioRecord? = null
     private var micThread: Thread? = null
-    private enum class PipeState { MONITOR, PLAYBACK }
+    private enum class PipeState { MONITOR, PLAYBACK, FEED }
     @Volatile private var pipeState = PipeState.MONITOR
     @Volatile private var liveRms = 0.0
     @Volatile private var livePeak = 0.0
@@ -898,6 +901,16 @@ class ConversationActivity : Activity(), RecognitionListener {
                 liveRms = rms
                 if (rms > livePeak) livePeak = rms
                 when (pipeState) {
+                    PipeState.FEED -> {
+                        // Feed mode: the recogniser is not holding the
+                        // mic; this pipeline is. Forward every chunk
+                        // (the writer thread owns the pipe; the queue
+                        // drops rather than ever blocking the mic).
+                        ringAppend(chunk, n)
+                        val copy = chunk.copyOf(n)
+                        val q = feedQueue
+                        if (q != null && !q.offer(copy)) { q.poll(); q.offer(copy) }
+                    }
                     PipeState.MONITOR -> {
                         ringAppend(chunk, n)
                         // Dynamic gate trigger: the fixed 55 RMS
@@ -991,6 +1004,7 @@ class ConversationActivity : Activity(), RecognitionListener {
         }
     }
     private fun stopGate() {
+        closeFeed()
         gateGeneration++
         gateActive = false
         monitorPaused = false
@@ -1118,6 +1132,75 @@ class ConversationActivity : Activity(), RecognitionListener {
         }
     }
 
+    // ---- Feed mode (EXTRA_AUDIO_SOURCE, retried with the research's
+    // differences): the app keeps the microphone and streams its own
+    // PCM into the recognition service through a pipe. Differences from
+    // the December attempt that never finalised: the three format
+    // extras are set explicitly, the feed starts with the ring buffer's
+    // pre-roll (which should also fix head clipping), the pipeline
+    // never stops during the session, and NO beep muting runs at all -
+    // silence (or not) is the experiment's result. A segmented session
+    // ends when the audio closes, so teardown closes the pipe.
+    @Volatile private var feedQueue: java.util.concurrent.ArrayBlockingQueue<ByteArray>? = null
+    @Volatile private var feedOut: android.os.ParcelFileDescriptor.AutoCloseOutputStream? = null
+    @Volatile private var feedWriter: Thread? = null
+
+    private fun startFeedSession() {
+        if (!conversationOn || listening || sessionActive || echoGuarded || !useGate()) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) { status.setText(R.string.voice_unavailable); return }
+        try {
+            val pipe = android.os.ParcelFileDescriptor.createPipe()
+            val queue = java.util.concurrent.ArrayBlockingQueue<ByteArray>(48)
+            val out = android.os.ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
+            feedQueue = queue; feedOut = out
+            val preRoll = ringSnapshot()
+            feedWriter = Thread {
+                try {
+                    if (preRoll.isNotEmpty()) out.write(preRoll)
+                    while (!Thread.currentThread().isInterrupted) {
+                        val data = queue.take()
+                        out.write(data)
+                    }
+                } catch (_: Exception) { }
+            }.apply { isDaemon = true; start() }
+            pipeState = PipeState.FEED
+            recognizer?.destroy()
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            recognizer?.setRecognitionListener(this)
+            requestFocus()
+            recognizer?.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+                .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pipe[0])
+                .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
+                .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, android.media.AudioFormat.ENCODING_PCM_16BIT)
+                .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 500L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L))
+            sessionActive = true
+            sessionReady = false
+            sessionStartMs = System.currentTimeMillis()
+            lastCallbackMs = System.currentTimeMillis()
+            listening = true
+            status.text = ""
+        } catch (_: Exception) {
+            closeFeed()
+            sessionActive = false
+            listening = false
+        }
+    }
+
+    private fun closeFeed() {
+        if (pipeState == PipeState.FEED) pipeState = PipeState.MONITOR
+        try { feedOut?.close() } catch (_: Exception) { }
+        feedOut = null
+        feedWriter?.interrupt(); feedWriter = null
+        feedQueue = null
+    }
+
     // Gate-triggered session: the monitor record hands the microphone to
     // a plain direct-mic recogniser session (the design that has always
     // worked on this device). The record is only stopped, not released,
@@ -1125,6 +1208,7 @@ class ConversationActivity : Activity(), RecognitionListener {
     // start while the record exists, the guard loop switches hand-off
     // to a full release (useReleaseMode) and retries once.
     private fun startDirectSession() {
+        if (asrEngine() == "feed") { startFeedSession(); return }
         if (!conversationOn || listening || sessionActive || echoGuarded || !useGate()) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) { status.setText(R.string.voice_unavailable); return }
@@ -1173,9 +1257,13 @@ class ConversationActivity : Activity(), RecognitionListener {
         monitorPaused = false
     }
     private fun endDirectSession() {
+        val wasFeed = pipeState == PipeState.FEED
+        closeFeed()
         sessionActive = false
         listening = false
-        if (useGate() && conversationOn && !echoGuarded) resumeMonitor()
+        // In feed mode the monitor never stopped, so there is nothing
+        // to resume - the pipeline is already running.
+        if (!wasFeed && useGate() && conversationOn && !echoGuarded) resumeMonitor()
     }
 
     private fun startListening() {

@@ -208,6 +208,7 @@
     <string name="engine_google">Google</string>
     <string name="engine_hatch">Meta</string>
     <string name="engine_ondevice">端末内</string>
+    <string name="engine_feed">音声フィード</string>
     <string name="mode_shallow">浅い</string>
     <string name="mode_auto">自動</string>
     <string name="mode_deep">深い</string>

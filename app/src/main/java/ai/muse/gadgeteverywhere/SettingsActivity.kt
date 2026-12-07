@@ -100,7 +100,7 @@ class SettingsActivity : Activity() {
             val pad = (4 * resources.displayMetrics.density).toInt()
             setPadding(pad, pad, pad, pad)
         }
-        for ((key, label) in listOf("google" to R.string.engine_google, "hatch" to R.string.engine_hatch, "ondevice" to R.string.engine_ondevice)) {
+        for ((key, label) in listOf("google" to R.string.engine_google, "hatch" to R.string.engine_hatch, "ondevice" to R.string.engine_ondevice, "feed" to R.string.engine_feed)) {
             val btn = Ui.bodyText(this, 14f).apply {
                 setText(label)
                 gravity = android.view.Gravity.CENTER
