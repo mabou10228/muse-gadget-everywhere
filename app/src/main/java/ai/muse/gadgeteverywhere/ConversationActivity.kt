@@ -1017,6 +1017,16 @@ class ConversationActivity : Activity(), RecognitionListener {
         } catch (e: Exception) {
             DeviceBridge.current?.emit("asr.probe.support", JSONObject().put("which", "ondevice").put("error", "create: ${e.message}"))
         }
+        // The puck also carries Meta's own recognition service (part of
+        // the built-in Aura assistant stack). Whether a third-party app
+        // may bind to it is unknown; the support check is the cheapest
+        // first gate.
+        try {
+            val hatch = android.content.ComponentName("com.facebook.aura", "com.facebook.aura.assist.HatchRecognitionService")
+            check("hatch", SpeechRecognizer.createSpeechRecognizer(this, hatch))
+        } catch (e: Exception) {
+            DeviceBridge.current?.emit("asr.probe.support", JSONObject().put("which", "hatch").put("error", "create: ${e.message}"))
+        }
     }
 
     // Gate-triggered session: the monitor record hands the microphone to
