@@ -97,10 +97,10 @@ class PresenceOrbView(context: Context) : View(context) {
             State.LISTENING -> 1.0 + smoothLevel * 0.035
             else -> 1.0
         }
-        val r = (baseR * breathe * pulse).toFloat()
+        val r = (baseR.toDouble() * breathe * pulse).toFloat()
 
         // 1) Outer glow: the sphere's light spilling onto the black.
-        val glowR = r * (1.45 + 0.10 * glow)
+        val glowR = (r.toDouble() * (1.45 + 0.10 * glow)).toFloat()
         paint.shader = RadialGradient(cx, cy, glowR,
             intArrayOf(Color.argb((70 * glow).toInt(), 0x19, 0x37, 0xD1),
                 Color.argb((26 * glow).toInt(), 0x11, 0x19, 0x50),
@@ -130,9 +130,9 @@ class PresenceOrbView(context: Context) : View(context) {
         )
         for (b in blobs) {
             val ang = t * orbitSpeed * b[2] + b[3]
-            val bx = cx + (cos(ang) * r * b[1]).toFloat()
-            val by = cy + (sin(ang * 1.3) * r * b[1] * 0.8).toFloat()
-            val br = (r * b[4] * (1.0 + 0.15 * smoothLevel)).toFloat()
+            val bx = cx + (cos(ang) * r.toDouble() * b[1]).toFloat()
+            val by = cy + (sin(ang * 1.3) * r.toDouble() * b[1] * 0.8).toFloat()
+            val br = (r.toDouble() * b[4] * (1.0 + 0.15 * smoothLevel)).toFloat()
             val col = b[0].toInt()
             paint.shader = RadialGradient(bx, by, br,
                 intArrayOf(Color.argb(blobAlpha.toInt(), Color.red(col), Color.green(col), Color.blue(col)), Color.TRANSPARENT),
