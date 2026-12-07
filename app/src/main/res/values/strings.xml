@@ -204,6 +204,10 @@
     <string name="conversation_stop">会話を停止</string>
     <string name="conversation_start_label">開始</string>
     <string name="conversation_stop_label">終了</string>
+    <string name="asr_engine">認識エンジン（実験）</string>
+    <string name="engine_google">Google</string>
+    <string name="engine_hatch">Meta</string>
+    <string name="engine_ondevice">端末内</string>
     <string name="mode_shallow">浅い</string>
     <string name="mode_auto">自動</string>
     <string name="mode_deep">深い</string>

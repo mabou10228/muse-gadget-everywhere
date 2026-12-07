@@ -59,6 +59,7 @@ class ConversationActivity : Activity(), RecognitionListener {
     private lateinit var toggle: android.widget.ImageButton
     private lateinit var toggleLabel: TextView
     private lateinit var bars: LevelBarsView
+    private lateinit var orb: PresenceOrbView
     private val thread = HandlerThread("muse-conversation-camera")
     private lateinit var worker: Handler
     private val main = Handler(Looper.getMainLooper())
@@ -260,6 +261,15 @@ class ConversationActivity : Activity(), RecognitionListener {
                 sessionActive -> LevelBarsView.State.LISTENING
                 preparing || (replyPending && !replyStarted) -> LevelBarsView.State.THINKING
                 else -> LevelBarsView.State.IDLE
+            }
+            // The presence orb mirrors the same truth, so a long
+            // background wait reads as "working", not as a hang.
+            orb.setLevel(liveRms / 900.0)
+            orb.state = when (bars.state) {
+                LevelBarsView.State.SPEAKING -> PresenceOrbView.State.SPEAKING
+                LevelBarsView.State.LISTENING -> PresenceOrbView.State.LISTENING
+                LevelBarsView.State.THINKING -> PresenceOrbView.State.THINKING
+                else -> PresenceOrbView.State.IDLE
             }
             main.postDelayed(this, 120L)
         }
@@ -483,8 +493,21 @@ class ConversationActivity : Activity(), RecognitionListener {
             }
         }
         stack.addView(toggleLabel)
+        // Presence orb in the upper area, which is otherwise empty in
+        // the small window size this screen is mostly used at. Sized
+        // from the real window once laid out.
+        orb = PresenceOrbView(this)
+        root.addView(orb)
         root.addView(stack)
         setContentView(root)
+        root.post {
+            val size = minOf((root.width * 0.46).toInt(), (root.height * 0.36).toInt())
+            if (size > 0) {
+                orb.layoutParams = FrameLayout.LayoutParams(size, size, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                    topMargin = (root.height * 0.07).toInt()
+                }
+            }
+        }
     }
 
     private fun startConversation() {
@@ -520,6 +543,7 @@ class ConversationActivity : Activity(), RecognitionListener {
         main.removeCallbacks(fastGuard)
         main.removeCallbacks(levelUi)
         bars.state = LevelBarsView.State.OFF
+        orb.state = PresenceOrbView.State.OFF
         stopGate()
         sessionActive = false
         abandonFocus()
@@ -960,8 +984,30 @@ class ConversationActivity : Activity(), RecognitionListener {
         pipeState = PipeState.MONITOR
         startDirectSession()
     }
+    // Recognition engine choice (Settings, experimental): "google"
+    // (default service), "hatch" (the puck's built-in Meta assistant
+    // service) or "ondevice" (Android System Intelligence). The beep
+    // comes from the Google service's own code, so a service that does
+    // not beep would retire the whole mute machinery.
+    private fun asrEngine(): String =
+        getSharedPreferences("conversation", MODE_PRIVATE).getString("asr_engine", "google") ?: "google"
+
+    private fun createRecognizer(): SpeechRecognizer {
+        return try {
+            when (asrEngine()) {
+                "hatch" -> SpeechRecognizer.createSpeechRecognizer(this,
+                    android.content.ComponentName("com.facebook.aura", "com.facebook.aura.assist.HatchRecognitionService"))
+                "ondevice" -> SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+                else -> SpeechRecognizer.createSpeechRecognizer(this)
+            }
+        } catch (e: Exception) {
+            SpeechRecognizer.createSpeechRecognizer(this)
+        }
+    }
+
     private fun logSession(outcome: String, error: Int = -1, hasText: Boolean = false) {
         DeviceBridge.current?.emit("session.debug", JSONObject()
+            .put("engine", asrEngine())
             .put("mode", if (useGate()) "gate-direct" else "legacy")
             .put("outcome", outcome)
             .put("error", error)
@@ -1055,7 +1101,7 @@ class ConversationActivity : Activity(), RecognitionListener {
         if (useReleaseMode) stopGate() else try { micRecord?.stop() } catch (_: Exception) { }
         try {
             recognizer?.destroy()
-            recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            recognizer = createRecognizer()
             recognizer?.setRecognitionListener(this)
             muteForStartBeep()
             requestFocus()
@@ -1113,7 +1159,7 @@ class ConversationActivity : Activity(), RecognitionListener {
         if (!SpeechRecognizer.isRecognitionAvailable(this)) { status.setText(R.string.voice_unavailable); return }
         try {
             recognizer?.destroy()
-            recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            recognizer = createRecognizer()
             recognizer?.setRecognitionListener(this)
             muteForStartBeep()
             requestFocus()

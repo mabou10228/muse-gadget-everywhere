@@ -82,6 +82,37 @@ class SettingsActivity : Activity() {
         toggle("mqtt_publish", R.string.mqtt_publish)
         section(R.string.settings_privacy, R.string.settings_privacy_help)
         toggle("notify_muse", R.string.notify_muse)
+        // Recognition engine (experimental): stored in the conversation
+        // preferences, read by the conversation screen per session.
+        var engineChoice = getSharedPreferences("conversation", MODE_PRIVATE).getString("asr_engine", "google") ?: "google"
+        val engineButtons = mutableMapOf<String, android.widget.TextView>()
+        fun refreshEngineButtons() {
+            engineButtons.forEach { (key, view) ->
+                val selected = key == engineChoice
+                view.setTextColor(getColor(if (selected) R.color.accent_ink else R.color.ink))
+                view.setBackgroundResource(if (selected) R.drawable.bg_mode_selected else 0)
+            }
+        }
+        group.addView(Ui.bodyText(this, 14f).apply { text = getString(R.string.asr_engine); setPadding(0, 20, 0, 0) })
+        val engineRow = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            setBackgroundResource(R.drawable.bg_mode_row)
+            val pad = (4 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad, pad, pad)
+        }
+        for ((key, label) in listOf("google" to R.string.engine_google, "hatch" to R.string.engine_hatch, "ondevice" to R.string.engine_ondevice)) {
+            val btn = Ui.bodyText(this, 14f).apply {
+                setText(label)
+                gravity = android.view.Gravity.CENTER
+                val d = resources.displayMetrics.density
+                setPadding((16 * d).toInt(), (6 * d).toInt(), (16 * d).toInt(), (6 * d).toInt())
+                setOnClickListener { engineChoice = key; refreshEngineButtons() }
+            }
+            engineButtons[key] = btn
+            engineRow.addView(btn)
+        }
+        group.addView(engineRow)
+        refreshEngineButtons()
         toggle("edge_tts", R.string.edge_tts, true)
         toggle("developer", R.string.developer_mode)
         content.addView(Ui.primaryButton(this, getString(R.string.save_settings)).apply {
@@ -99,6 +130,7 @@ class SettingsActivity : Activity() {
                     } else {
                         try {
                             AppSettings.write(this@SettingsActivity, result)
+                            getSharedPreferences("conversation", MODE_PRIVATE).edit().putString("asr_engine", engineChoice).apply()
                             GadgetService.stop(this@SettingsActivity)
                             Toast.makeText(this@SettingsActivity, R.string.settings_saved, Toast.LENGTH_LONG).show()
                             finish()
