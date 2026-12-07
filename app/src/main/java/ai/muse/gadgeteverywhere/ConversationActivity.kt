@@ -131,6 +131,22 @@ class ConversationActivity : Activity(), RecognitionListener {
                     resumeMonitor()
                 }
             }
+            // Feed sessions never finalise on their own: a segmented
+            // (EXTRA_AUDIO_SOURCE) session ends only when its audio
+            // closes, so without an endpoint of our own every utterance
+            // waits for the 12 s no-callback watchdog below - and stray
+            // callbacks keep postponing even that (field logs: sessions
+            // of 15-64 s, all delivered by rescue). That reads to the
+            // user as slow thinking; it is really a late send. When the
+            // partial text has been stable for a moment after speech,
+            // close the pipe and let the service finalise: onResults
+            // then delivers through the normal path, and the watchdog
+            // stays as the fallback if no result comes.
+            if (sessionActive && sessionIsFeed && !echoGuarded && feedQueue != null &&
+                sessionSpeechBegan && lastPartialText.isNotBlank() &&
+                System.currentTimeMillis() - lastPartialAtMs > 1200L) {
+                closeFeed()
+            }
             // A ready session with no callback for a long stretch is
             // stuck: rescue whatever partial text exists and move on.
             if (sessionActive && sessionReady && System.currentTimeMillis() - lastCallbackMs > 12000L) {
@@ -737,6 +753,7 @@ class ConversationActivity : Activity(), RecognitionListener {
     // handlers then schedule the unmute). If speech begins, the watch
     // is cancelled and the streams come straight back.
     @Volatile private var sessionSpeechBegan = false
+    @Volatile private var sessionIsFeed = false
     @Volatile private var beepSessionGen = 0
     private fun watchForSilentSessionEnd() {
         if (asrEngine() == "feed") return // no mute machinery in feed mode
@@ -1200,6 +1217,8 @@ class ConversationActivity : Activity(), RecognitionListener {
                 .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
                 .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L))
             sessionActive = true
+            sessionIsFeed = true
+            sessionSpeechBegan = false
             sessionReady = false
             sessionStartMs = System.currentTimeMillis()
             lastCallbackMs = System.currentTimeMillis()
@@ -1208,6 +1227,7 @@ class ConversationActivity : Activity(), RecognitionListener {
         } catch (_: Exception) {
             closeFeed()
             sessionActive = false
+            sessionIsFeed = false
             listening = false
         }
     }
@@ -1248,6 +1268,7 @@ class ConversationActivity : Activity(), RecognitionListener {
                 .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
                 .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L))
             sessionActive = true
+            sessionIsFeed = false
             sessionReady = false
             sessionStartMs = System.currentTimeMillis()
             lastCallbackMs = System.currentTimeMillis()
@@ -1280,6 +1301,7 @@ class ConversationActivity : Activity(), RecognitionListener {
         val wasFeed = pipeState == PipeState.FEED
         closeFeed()
         sessionActive = false
+        sessionIsFeed = false
         listening = false
         // In feed mode the monitor never stopped, so there is nothing
         // to resume - the pipeline is already running.
