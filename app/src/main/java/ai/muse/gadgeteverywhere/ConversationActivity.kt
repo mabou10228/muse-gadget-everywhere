@@ -823,7 +823,11 @@ class ConversationActivity : Activity(), RecognitionListener {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
         gateActive = true
         val gen = gateGeneration
-        status.text = "待機中"
+        // No routine state text: listening/waiting is shown by the
+        // level bars and the mic button, not by words. The status line
+        // is reserved for out-of-the-ordinary events (errors, permission
+        // requests) only.
+        status.text = ""
         micThread = kotlin.concurrent.thread(name = "muse-mic-pipeline") {
             var record: AudioRecord? = null
             var attempts = 0
@@ -1046,7 +1050,7 @@ class ConversationActivity : Activity(), RecognitionListener {
             lastCallbackMs = System.currentTimeMillis()
             listening = true
             watchForSilentSessionEnd()
-            status.setText(R.string.voice_recording)
+            status.text = ""
         } catch (_: Exception) {
             sessionActive = false
             listening = false
@@ -1100,7 +1104,7 @@ class ConversationActivity : Activity(), RecognitionListener {
                 .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L))
             listening = true
             watchForSilentSessionEnd()
-            status.setText(R.string.voice_recording)
+            status.text = ""
         } catch (_: Exception) { status.setText(R.string.voice_unavailable) }
     }
     private fun scheduleRestart(delayMs: Long = 400L) {
