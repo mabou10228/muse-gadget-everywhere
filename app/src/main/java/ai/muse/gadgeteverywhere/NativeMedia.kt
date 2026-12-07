@@ -287,6 +287,7 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
                         val item = MediaItem.fromUri(DeviceBridge.resourceUri(context, relative))
                         if (first) {
                             speechState = "queued"
+                            duckSpeech(false)
                             speechPlayer.setMediaItem(item)
                             speechPlayer.prepare()
                             speechPlayer.play()
@@ -382,7 +383,18 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
         .put("language", tts?.voice?.locale?.toLanguageTag() ?: JSONObject.NULL)
     }
 
+    // Barge-in ducking: while the user starts talking over a reply,
+    // the speech player's volume drops at once so the reply yields;
+    // the full stop follows only if the user's speech sustains. A
+    // false duck is just a brief dip, so this stage can react fast.
+    @Volatile private var speechDucked = false
+    fun duckSpeech(duck: Boolean) {
+        speechDucked = duck
+        try { speechPlayer.volume = if (duck) 0.15f else 1.0f } catch (_: Exception) { }
+    }
+
     fun stopSpeech(): JSONObject {
+        duckSpeech(false)
         tts?.stop()
         speechPlayer.stop()
         speechPlayer.clearMediaItems()

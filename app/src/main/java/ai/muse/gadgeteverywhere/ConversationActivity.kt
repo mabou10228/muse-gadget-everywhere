@@ -885,6 +885,8 @@ class ConversationActivity : Activity(), RecognitionListener {
             var windowSum = 0.0
             var windowIdx = 0
             var windowCount = 0
+            var ducked = false
+            var duckAtMs = 0L
             while (gateActive && gen == gateGeneration) {
                 if (monitorPaused) { try { Thread.sleep(30) } catch (_: Exception) { }; continue }
                 val n = try { record.read(chunk, 0, chunk.size) } catch (_: Exception) { -1 }
@@ -925,6 +927,7 @@ class ConversationActivity : Activity(), RecognitionListener {
                             leakSum += rms; leakSamples++
                             if (leakSamples == 4) leakBaseline = leakSum / 4.0
                             loudChunks = 0
+                            ducked = false
                             windowSum = 0.0; windowIdx = 0; windowCount = 0
                             windowRms.fill(0.0)
                         } else {
@@ -950,7 +953,34 @@ class ConversationActivity : Activity(), RecognitionListener {
                                 loudChunks++
                                 if (loudChunks > bargeMaxRun) bargeMaxRun = loudChunks
                             } else loudChunks = 0
-                            if (loudChunks >= 3 && windowCount >= 4 && windowSum / windowCount > trigger) {
+                            // Ducking stage (2026-12-07): two loud chunks
+                            // in a row already dip the reply to 15%
+                            // volume, so the user hears it yield the
+                            // moment he starts speaking. A false duck is
+                            // only a brief dip, so this can be fast; the
+                            // full stop below stays the strict stage.
+                            if (!ducked && loudChunks >= 2) {
+                                ducked = true; duckAtMs = System.currentTimeMillis()
+                                DeviceBridge.current?.emit("barge.duck", JSONObject().put("trigger", trigger.toInt()))
+                                main.post { try { DeviceBridge.current?.media?.duckSpeech(true) } catch (_: Exception) { } }
+                            }
+                            if (ducked && loudChunks == 0 && System.currentTimeMillis() - duckAtMs > 700L) {
+                                ducked = false
+                                main.post { try { DeviceBridge.current?.media?.duckSpeech(false) } catch (_: Exception) { } }
+                            }
+                            // Stop stage, retuned the same day: the old
+                            // mean over the last 5 chunks let the pauses
+                            // between the user's short phrases drag the
+                            // mean under the trigger (logged: max_run 3,
+                            // peak 608, no trigger) while the reply
+                            // talked over him. Judge the mean of the
+                            // last 3 chunks instead, slightly discounted;
+                            // a long loud run stops regardless.
+                            val recentCount = minOf(3, windowCount)
+                            var recentSum = 0.0
+                            for (k in 0 until recentCount) recentSum += windowRms[(windowIdx - 1 - k + windowRms.size * 2) % windowRms.size]
+                            val recentMean = if (recentCount > 0) recentSum / recentCount else 0.0
+                            if ((loudChunks >= 3 && recentMean > trigger * 0.85) || loudChunks >= 6) {
                                 loudChunks = 0
                                 main.post { interruptFromPipeline() }
                             }
