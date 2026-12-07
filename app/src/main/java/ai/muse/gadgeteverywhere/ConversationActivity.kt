@@ -185,14 +185,26 @@ class ConversationActivity : Activity(), RecognitionListener {
         if (echoGuarded) return
         if (useGate()) {
             echoGuarded = true
-            if (listening) { guardCancelling = true; recognizer?.cancel(); listening = false }
-            if (sessionActive) {
-                // Playback starting mid-utterance (the reply arrived
-                // while the user was adding something): rescue what was
-                // already said instead of dropping it.
-                val partial = lastPartialText
-                sessionActive = false; unmuteBeeps(); abandonFocus()
-                if (partial.isNotBlank()) main.post { if (conversationOn) sendTranscript(partial) }
+            // A live feed session runs THROUGH playback: the pipe
+            // keeps streaming (the PLAYBACK mic branch forwards the
+            // chunks), so partials keep arriving while Muse speaks
+            // and the text-confirmed barge-in can judge them. Cancelling
+            // or ending it here would blind that stage.
+            val feedLive = pipeState == PipeState.FEED && sessionActive
+            if (feedLive) {
+                feedThroughPlayback = true
+                bargeCandidate = ""
+                textBargeStopped = false
+            } else {
+                if (listening) { guardCancelling = true; recognizer?.cancel(); listening = false }
+                if (sessionActive) {
+                    // Playback starting mid-utterance (the reply arrived
+                    // while the user was adding something): rescue what was
+                    // already said instead of dropping it.
+                    val partial = lastPartialText
+                    sessionActive = false; unmuteBeeps(); abandonFocus()
+                    if (partial.isNotBlank()) main.post { if (conversationOn) sendTranscript(partial) }
+                }
             }
             // The monitor record may be stopped for a session: bring it
             // back so PLAYBACK level monitoring has live audio.
@@ -222,7 +234,12 @@ class ConversationActivity : Activity(), RecognitionListener {
                     DeviceBridge.current?.emit("barge.debug", JSONObject().put("peak_rms", bargePeakRms.toInt()).put("source", micSourceLabel).put("triggered", false)
                         .put("baseline", leakBaseline.toInt()).put("trigger", bargeTriggerUsed.toInt()).put("max_run", bargeMaxRun))
                 }
-                pipeState = PipeState.MONITOR
+                // If the feed session survived playback, the pipeline
+                // goes back to streaming to it; otherwise plain monitor.
+                pipeState = if (feedThroughPlayback && sessionActive) PipeState.FEED else PipeState.MONITOR
+                feedThroughPlayback = false
+                bargeCandidate = ""
+                textBargeStopped = false
             }
         } else stopBargeMonitor()
     }
@@ -866,6 +883,7 @@ class ConversationActivity : Activity(), RecognitionListener {
             var windowCount = 0
             var ducked = false
             var duckAtMs = 0L
+            var duckLoudTotal = 0
             while (gateActive && gen == gateGeneration) {
                 if (monitorPaused) { try { Thread.sleep(30) } catch (_: Exception) { }; continue }
                 val n = try { record.read(chunk, 0, chunk.size) } catch (_: Exception) { -1 }
@@ -908,6 +926,16 @@ class ConversationActivity : Activity(), RecognitionListener {
                     }
                     PipeState.PLAYBACK -> {
                         ringAppend(chunk, n)
+                        // Through-playback feed session: keep its pipe
+                        // fed so partials keep arriving while Muse
+                        // speaks (the text barge-in stage reads them).
+                        if (feedThroughPlayback) {
+                            val q = feedQueue
+                            if (q != null) {
+                                val copy = chunk.copyOf(n)
+                                if (!q.offer(copy)) { q.poll(); q.offer(copy) }
+                            }
+                        }
                         if (rms > bargePeakRms) bargePeakRms = rms
                         // No AEC on this device: measure the playback
                         // leakage level during the first ~250 ms, then
@@ -949,28 +977,29 @@ class ConversationActivity : Activity(), RecognitionListener {
                             // only a brief dip, so this can be fast; the
                             // full stop below stays the strict stage.
                             if (!ducked && loudChunks >= 2) {
-                                ducked = true; duckAtMs = System.currentTimeMillis()
+                                ducked = true; duckAtMs = System.currentTimeMillis(); duckLoudTotal = 0
                                 DeviceBridge.current?.emit("barge.duck", JSONObject().put("trigger", trigger.toInt()))
                                 main.post { try { DeviceBridge.current?.media?.duckSpeech(true) } catch (_: Exception) { } }
                             }
+                            if (ducked && rms > trigger) duckLoudTotal++
                             if (ducked && loudChunks == 0 && System.currentTimeMillis() - duckAtMs > 700L) {
-                                ducked = false
+                                ducked = false; duckLoudTotal = 0
                                 main.post { try { DeviceBridge.current?.media?.duckSpeech(false) } catch (_: Exception) { } }
                             }
-                            // Stop stage, retuned the same day: the old
-                            // mean over the last 5 chunks let the pauses
-                            // between the user's short phrases drag the
-                            // mean under the trigger (logged: max_run 3,
-                            // peak 608, no trigger) while the reply
-                            // talked over him. Judge the mean of the
-                            // last 3 chunks instead, slightly discounted;
-                            // a long loud run stops regardless.
-                            val recentCount = minOf(3, windowCount)
-                            var recentSum = 0.0
-                            for (k in 0 until recentCount) recentSum += windowRms[(windowIdx - 1 - k + windowRms.size * 2) % windowRms.size]
-                            val recentMean = if (recentCount > 0) recentSum / recentCount else 0.0
-                            if ((loudChunks >= 3 && recentMean > trigger * 0.85) || loudChunks >= 6) {
-                                loudChunks = 0
+                            // The level stage no longer stops the reply
+                            // on its own judgement of a short burst: field
+                            // logs showed the user's interjections are
+                            // short phrases whose loud runs (1-2 chunks)
+                            // never met any run/mean criterion, so the
+                            // reply talked over him while ducked. Stopping
+                            // is the text stage's job now (a partial that
+                            // is not the reply's own words - see
+                            // onPartialResults). This cumulative valve is
+                            // only the safety net for sound the recogniser
+                            // never turns into words: about 0.75 s of loud
+                            // chunks accumulated while ducked.
+                            if (ducked && duckLoudTotal >= 12) {
+                                duckLoudTotal = 0
                                 main.post { interruptFromPipeline() }
                             }
                         }
@@ -1001,8 +1030,16 @@ class ConversationActivity : Activity(), RecognitionListener {
         lastInterruptMs = System.currentTimeMillis()
         LocalClient.execute(this, "speech.stop", JSONObject()) { }
         echoGuarded = false
-        pipeState = PipeState.MONITOR
-        startDirectSession()
+        if (feedThroughPlayback && sessionActive && feedQueue != null) {
+            // The feed session is still live and already holds the
+            // interrupting utterance: keep streaming to it and let its
+            // own result deliver the words through the normal path.
+            feedThroughPlayback = false
+            pipeState = PipeState.FEED
+        } else {
+            pipeState = PipeState.MONITOR
+            startDirectSession()
+        }
     }
     // Recognition engine choice (Settings, experimental): "google"
     // (default service), "hatch" (the puck's built-in Meta assistant
@@ -1120,6 +1157,12 @@ class ConversationActivity : Activity(), RecognitionListener {
     @Volatile private var feedQueue: java.util.concurrent.ArrayBlockingQueue<ByteArray>? = null
     @Volatile private var feedOut: android.os.ParcelFileDescriptor.AutoCloseOutputStream? = null
     @Volatile private var feedWriter: Thread? = null
+    // Set while a feed session is being kept alive across playback:
+    // the PLAYBACK mic branch keeps forwarding chunks to its pipe, and
+    // its partials feed the text-confirmed barge-in (see onPartialResults).
+    @Volatile private var feedThroughPlayback = false
+    @Volatile private var bargeCandidate = ""
+    @Volatile private var textBargeStopped = false
 
     private fun startFeedSession() {
         if (!conversationOn || listening || sessionActive || echoGuarded || !useGate()) return
@@ -1170,6 +1213,7 @@ class ConversationActivity : Activity(), RecognitionListener {
     }
 
     private fun closeFeed() {
+        feedThroughPlayback = false
         if (pipeState == PipeState.FEED) pipeState = PipeState.MONITOR
         try { feedOut?.close() } catch (_: Exception) { }
         feedOut = null
@@ -1430,6 +1474,37 @@ class ConversationActivity : Activity(), RecognitionListener {
                 lastPartialText = text
                 lastPartialAtMs = System.currentTimeMillis()
             }
+            // Text-confirmed barge-in: while the reply plays, a partial
+            // that is not a fragment of the spoken reply can only be
+            // the user's voice - the leak recognises as the reply's own
+            // words by definition. The level stage has already ducked
+            // the reply, so this stage only has to stop it.
+            if (feedThroughPlayback && sessionActive && !textBargeStopped) {
+                val playing = try { DeviceBridge.current?.media?.isSpeechPlaying() == true } catch (_: Exception) { false }
+                if (playing) checkTextBarge(text)
+            }
+        }
+    }
+
+    // Two consecutive growing partials confirm a text barge-in: a
+    // single stray partial can be a leak misrecognition that slips
+    // past the containment check, but a hallucination does not grow
+    // coherently across two updates.
+    private fun checkTextBarge(partial: String) {
+        val textNorm = normalizeForEcho(partial)
+        if (textNorm.length < 3) return
+        if (lastSpokenText.isNotBlank() && System.currentTimeMillis() - lastSpokenAtMs < 15_000L) {
+            val spokenNorm = normalizeForEcho(lastSpokenText)
+            if (spokenNorm.length >= 8 && spokenNorm.contains(textNorm)) { bargeCandidate = ""; return }
+        }
+        val candidate = bargeCandidate
+        if (candidate.isNotEmpty() && (textNorm.startsWith(candidate) || candidate.startsWith(textNorm))) {
+            textBargeStopped = true
+            bargeCandidate = ""
+            DeviceBridge.current?.emit("barge.text", JSONObject().put("text", partial).put("matched", false))
+            LocalClient.execute(this, "speech.stop", JSONObject()) { }
+        } else {
+            bargeCandidate = textNorm
         }
     }
 
