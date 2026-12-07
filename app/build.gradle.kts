@@ -1,3 +1,5 @@
+import java.net.URL
+
 plugins {
     id("com.android.application")
     id("com.chaquo.python")
@@ -67,29 +69,32 @@ android {
 
 // Silero VAD model: a 2.2 MB binary that cannot live in this repo's
 // text-based file flow, so it is fetched at build time into a
-// generated assets dir (pinned by size check). The app degrades to
-// level-only gating if the asset is somehow absent at runtime.
-val vadModelDir = layout.buildDirectory.dir("generated/vadAssets")
-val fetchVadModel = tasks.register("fetchVadModel") {
-    val out = vadModelDir.get().file("silero_vad.onnx").asFile
-    outputs.file(out)
-    doLast {
+// generated assets dir (pinned by size check) and wired in through
+// the variant sources API (AGP 9 removed the legacy sourceSets
+// assets.srcDir route). The app degrades to level-only gating if
+// the asset is somehow absent at runtime.
+abstract class FetchVadModelTask : DefaultTask() {
+    @get:org.gradle.api.tasks.OutputDirectory
+    abstract val outputDir: org.gradle.api.file.DirectoryProperty
+
+    @org.gradle.api.tasks.TaskAction
+    fun fetch() {
+        val out = outputDir.get().file("silero_vad.onnx").asFile
         if (!out.isFile || out.length() < 1_000_000L) {
             out.parentFile.mkdirs()
-            val url = java.net.URL("https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx")
-            url.openStream().use { input -> out.outputStream().use { input.copyTo(it) } }
+            URL("https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx")
+                .openStream().use { input -> out.outputStream().use { input.copyTo(it) } }
         }
         check(out.length() in 1_000_000L..4_000_000L) { "silero_vad.onnx size looks wrong: ${out.length()}" }
     }
 }
-android {
-    sourceSets {
-        getByName("main") { assets.srcDir(vadModelDir) }
-    }
+val fetchVadModel = tasks.register<FetchVadModelTask>("fetchVadModel") {
+    outputDir.set(layout.buildDirectory.dir("generated/vadAssets"))
 }
-tasks.named("preBuild") { dependsOn(fetchVadModel) }
-tasks.configureEach {
-    if (name.startsWith("merge") && name.endsWith("Assets")) dependsOn(fetchVadModel)
+androidComponents {
+    onVariants { variant ->
+        variant.sources.assets?.addGeneratedSourceDirectory(fetchVadModel, FetchVadModelTask::outputDir)
+    }
 }
 
 chaquopy {
