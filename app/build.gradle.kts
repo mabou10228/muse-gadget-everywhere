@@ -125,7 +125,9 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-dash:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
     implementation("androidx.media3:media3-session:1.5.1")
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
+    // 1.32.0: verified locally that all 64-bit .so LOAD segments are
+    // 0x4000-aligned (the repo's 16K check rejected 1.20.0's 4K libs).
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
     implementation("com.google.mlkit:image-labeling:17.0.9")
