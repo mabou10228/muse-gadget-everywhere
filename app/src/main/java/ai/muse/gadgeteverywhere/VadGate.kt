@@ -35,6 +35,19 @@ class VadGate private constructor(
     @Volatile var lastProbability = 0f
         private set
 
+    // Field diagnostics: the first build swallowed every window
+    // failure silently, so a VAD that never ran was indistinguishable
+    // from a VAD that judged everything non-speech. These counters
+    // and the first error are surfaced through gate.debug events.
+    @Volatile var windowsRun = 0
+        private set
+    @Volatile var windowsFailed = 0
+        private set
+    @Volatile var lastError: String? = null
+        private set
+    @Volatile var peakProbability = 0f
+        private set
+
     fun reset() {
         state = FloatArray(2 * 1 * 128)
         filled = 0
@@ -76,6 +89,8 @@ class VadGate private constructor(
             val results = session.run(mapOf("input" to input, "state" to stateTensor, "sr" to sr))
             val out = results[0].value as Array<FloatArray>
             lastProbability = out[0][0]
+            windowsRun++
+            if (lastProbability > peakProbability) peakProbability = lastProbability
             val newState = results[1].value as Array<Array<FloatArray>>
             var k = 0
             for (a in newState) for (b in a) for (v in b) state[k++] = v
@@ -83,9 +98,13 @@ class VadGate private constructor(
             input.close()
             stateTensor.close()
             sr.close()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             // A failed window keeps the previous probability; the
-            // level logic still bounds behaviour.
+            // level logic still bounds behaviour. The failure itself
+            // is recorded so the field logs can tell a broken model
+            // apart from a strict one.
+            windowsFailed++
+            if (lastError == null) lastError = e.javaClass.simpleName + ": " + (e.message ?: "")
         }
     }
 

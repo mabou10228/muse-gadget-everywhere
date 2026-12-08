@@ -982,6 +982,11 @@ class ConversationActivity : Activity(), RecognitionListener {
             try { record.startRecording() } catch (_: Exception) { return@thread }
             val chunk = ByteArray(2048) // 1024 samples = 64 ms
             var loudChunks = 0
+            var loudRunChunks = 0
+            var loudGapChunks = 0
+            var loudRunPlayback = 0
+            var chunksSeen = 0L
+            var vadPeakMonitor = 0f
             val windowRms = DoubleArray(5)
             var windowSum = 0.0
             var windowIdx = 0
@@ -1013,6 +1018,20 @@ class ConversationActivity : Activity(), RecognitionListener {
                     vadGate!!.probability(chunk, n) else 0f
                 if (pipeState == PipeState.PLAYBACK && vadProb > vadPeak) vadPeak = vadProb
                 val isSpeech = vadGate == null || vadProb >= 0.5f
+                // Gate observability: one snapshot a few seconds in
+                // and one later, so a dead or strict VAD is visible
+                // in the event log instead of guesswork.
+                chunksSeen++
+                if (chunksSeen == 47L || chunksSeen == 156L) {
+                    DeviceBridge.current?.emit("gate.debug", JSONObject()
+                        .put("vad", vadGate != null)
+                        .put("vad_windows", vadGate?.windowsRun ?: -1)
+                        .put("vad_failed", vadGate?.windowsFailed ?: -1)
+                        .put("vad_error", vadGate?.lastError ?: "")
+                        .put("vad_peak", vadGate?.peakProbability ?: 0f)
+                        .put("floor", noiseFloorRms.toInt())
+                        .put("trigger", gateTriggerRms().toInt()))
+                }
                 when (pipeState) {
                     PipeState.FEED -> {
                         // Feed mode: the recogniser is not holding the
@@ -1026,6 +1045,14 @@ class ConversationActivity : Activity(), RecognitionListener {
                     }
                     PipeState.MONITOR -> {
                         ringAppend(chunk, n)
+                        if (vadProb > vadPeakMonitor) vadPeakMonitor = vadProb
+                        // Sustained-loud run, tracked independently
+                        // of the VAD (short dips between syllables
+                        // tolerated). This is the fallback path
+                        // below: the learned gate must never be a
+                        // single point of total failure.
+                        if (rms > gateTriggerRms()) { loudRunChunks++; loudGapChunks = 0 }
+                        else { loudGapChunks++; if (loudGapChunks > 2) { loudRunChunks = 0; loudGapChunks = 0 } }
                         // Dynamic gate trigger: the fixed 55 RMS
                         // threshold sat barely above this room's
                         // ambient floor (~26), so silence kept
@@ -1037,17 +1064,36 @@ class ConversationActivity : Activity(), RecognitionListener {
                         if (rms > gateTriggerRms() && isSpeech) {
                             lastSpeechOnsetMs = System.currentTimeMillis()
                             loudChunks++
-                            if (loudChunks >= 2) { loudChunks = 0; main.post { startDirectSession() } }
+                            if (loudChunks >= 2) { loudChunks = 0; loudRunChunks = 0; main.post { startDirectSession() } }
                         } else {
                             loudChunks = 0
-                            // Speech-shaped quiet sound is not ambient
-                            // floor either; only true non-speech feeds
-                            // the floor estimate. Music is not floor
-                            // either: letting the estimate learn music
-                            // would hold the trigger above the user's
-                            // voice for as long as it plays.
+                            // Fallback: ~0.7 s of sustained loud
+                            // sound that the VAD never confirmed is
+                            // treated as speech anyway. A cough or a
+                            // throat-clear is over well before that;
+                            // a person who keeps talking is not. The
+                            // first field build proved the need: the
+                            // VAD loaded yet no session ever opened,
+                            // and the conversation was simply deaf.
+                            if (loudRunChunks >= 11) {
+                                loudRunChunks = 0
+                                DeviceBridge.current?.emit("gate.fallback", JSONObject()
+                                    .put("rms", rms.toInt())
+                                    .put("vad_peak", vadPeakMonitor)
+                                    .put("vad_error", vadGate?.lastError ?: ""))
+                                main.post { startDirectSession() }
+                            }
+                            // The floor estimate learns only from
+                            // chunks that are not loud: speech the
+                            // VAD failed to confirm used to feed it
+                            // too, dragging the trigger up towards
+                            // the user's own voice. Music is not
+                            // floor either: letting the estimate
+                            // learn music would hold the trigger
+                            // above the user's voice for as long as
+                            // it plays.
                             val mediaPlaying = try { DeviceBridge.current?.media?.isMediaPlaying() == true } catch (_: Exception) { false }
-                            if ((vadGate == null || vadProb < 0.5f) && !mediaPlaying) {
+                            if (rms <= gateTriggerRms() && (vadGate == null || vadProb < 0.5f) && !mediaPlaying) {
                                 noiseFloorRms = if (noiseFloorRms <= 0.0) rms
                                     else noiseFloorRms * 0.95 + rms * 0.05
                             }
@@ -1073,6 +1119,7 @@ class ConversationActivity : Activity(), RecognitionListener {
                             leakSum += rms; leakSamples++
                             if (leakSamples == 4) leakBaseline = leakSum / 4.0
                             loudChunks = 0
+                            loudRunPlayback = 0
                             ducked = false
                             windowSum = 0.0; windowIdx = 0; windowCount = 0
                             windowRms.fill(0.0)
@@ -1090,12 +1137,20 @@ class ConversationActivity : Activity(), RecognitionListener {
                             val trigger = (leakBaseline * BARGE_TRIGGER_MULTIPLIER)
                                 .coerceIn(BARGE_TRIGGER_FLOOR, BARGE_TRIGGER_CAP)
                             bargeTriggerUsed = trigger
+                            // Same sustained-loud fallback as the
+                            // monitor gate: if the VAD never confirms
+                            // yet the loud sound sustains (~0.7 s),
+                            // treat it as speech for the duck stage,
+                            // so a broken VAD cannot make replies
+                            // talk over the user either.
+                            if (rms > trigger) loudRunPlayback++ else loudRunPlayback = 0
+                            val isSpeechP = isSpeech || loudRunPlayback >= 11
                             val slot = windowIdx % windowRms.size
                             windowSum += rms - windowRms[slot]
                             windowRms[slot] = rms
                             windowIdx++
                             if (windowCount < windowRms.size) windowCount++
-                            if (rms > trigger && isSpeech) {
+                            if (rms > trigger && isSpeechP) {
                                 loudChunks++
                                 if (loudChunks > bargeMaxRun) bargeMaxRun = loudChunks
                             } else loudChunks = 0
@@ -1110,7 +1165,7 @@ class ConversationActivity : Activity(), RecognitionListener {
                                 DeviceBridge.current?.emit("barge.duck", JSONObject().put("trigger", trigger.toInt()))
                                 main.post { try { DeviceBridge.current?.media?.duckSpeech(true) } catch (_: Exception) { } }
                             }
-                            if (ducked && rms > trigger && isSpeech) duckLoudTotal++
+                            if (ducked && rms > trigger && isSpeechP) duckLoudTotal++
                             if (ducked && loudChunks == 0 && System.currentTimeMillis() - duckAtMs > 700L) {
                                 ducked = false; duckLoudTotal = 0
                                 main.post { try { DeviceBridge.current?.media?.duckSpeech(false) } catch (_: Exception) { } }
