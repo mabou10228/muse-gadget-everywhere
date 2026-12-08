@@ -1750,6 +1750,16 @@ class ConversationActivity : Activity(), RecognitionListener {
             startConversation()
         } else status.setText(if (code == 1) R.string.camera_permission else R.string.voice_permission)
     }
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // Assistant-shortcut entry while this screen is already in
+        // front: onResume does not fire again in that case, so make
+        // the guarantee here instead - arriving via the shortcut
+        // always means the conversation (and recognition) is running.
+        if (!conversationOn && !isDestroyed) startConversation()
+    }
+
     override fun onResume() {
         super.onResume()
         active = true
