@@ -129,7 +129,7 @@ class MuseRecognitionService : RecognitionService() {
         }
 
         override fun onResults(results: Bundle?) {
-            try { callback.recognitionResults(results) } catch (_: Exception) { }
+            try { callback.results(results) } catch (_: Exception) { }
             main.post { destroyFor(callback) }
         }
 
