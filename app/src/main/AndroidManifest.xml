@@ -86,6 +86,21 @@
             android:name=".GadgetService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice|mediaPlayback|microphone" />
+        <service
+            android:name=".MuseVoiceInteractionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION">
+            <meta-data
+                android:name="android.voice_interaction"
+                android:resource="@xml/voice_interaction_service" />
+            <intent-filter>
+                <action android:name="android.service.voice.VoiceInteractionService" />
+            </intent-filter>
+        </service>
+        <service
+            android:name=".MuseVoiceInteractionSessionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION" />
         <receiver
             android:name=".BootReceiver"
             android:exported="true">
