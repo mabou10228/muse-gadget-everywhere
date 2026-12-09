@@ -22,7 +22,13 @@ import android.widget.TextView
 import org.json.JSONObject
 import java.io.File
 
-/** Camera permission and a visible preview precede every user-initiated capture. */
+/**
+ * Camera permission and a visible preview precede every capture.
+ * While this screen is open, the visible preview is also sampled at about
+ * 5 fps into [PreCaptureBuffer] (latest frame only, in memory), so a
+ * trigger can use the frame from that moment without a shutter restart.
+ * The existing still capture and its file-based flow are unchanged.
+ */
 @Suppress("DEPRECATION")
 class CameraActivity : Activity(), TextureView.SurfaceTextureListener {
     private lateinit var preview: TextureView
@@ -39,6 +45,22 @@ class CameraActivity : Activity(), TextureView.SurfaceTextureListener {
     private var orientation = 0
     private var captured = ""
     @Volatile private var generation = 0
+    private var lastPreCaptureMs = 0L
+    private val preCaptureLoop = object : Runnable {
+        override fun run() {
+            if (!active) return
+            val now = System.currentTimeMillis()
+            if (camera != null && preview.isAvailable && now - lastPreCaptureMs >= 200L) {
+                lastPreCaptureMs = now
+                try {
+                    preview.getBitmap(PreCaptureBuffer.WIDTH, PreCaptureBuffer.HEIGHT)?.let { frame ->
+                        try { PreCaptureBuffer.store(frame) } finally { frame.recycle() }
+                    }
+                } catch (_: Exception) { /* preview not ready yet */ }
+            }
+            main.postDelayed(this, 200L)
+        }
+    }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -60,6 +82,20 @@ class CameraActivity : Activity(), TextureView.SurfaceTextureListener {
                 else if (camera == null) openCamera() else capture()
             }
         })
+        content.addView(Ui.secondaryButton(this, getString(R.string.precapture_use)).apply {
+            setOnClickListener {
+                // Trigger path: no shutter, no session restart. Writes the
+                // buffered frame out and hands it over in the same relative
+                // path format as a still capture.
+                val relative = PreCaptureBuffer.writeSnapshotToWorkspace(this@CameraActivity)
+                if (relative != null) {
+                    PreCaptureBuffer.writeSnapshotToCache(this@CameraActivity)
+                    captured = relative
+                    DeviceBridge.current?.emit("camera.captured", JSONObject().put("path", relative).put("precapture", true))
+                    status.text = getString(R.string.camera_saved, relative)
+                } else status.setText(R.string.camera_failed)
+            }
+        })
         content.addView(Ui.secondaryButton(this, getString(R.string.camera_analyze)).apply {
             setOnClickListener {
                 if (captured.isNotEmpty()) LocalClient.execute(this@CameraActivity, "vision.analyze", JSONObject().put("path", captured)) { status.text = it.toString(2) }
@@ -75,7 +111,10 @@ class CameraActivity : Activity(), TextureView.SurfaceTextureListener {
         val requestGeneration = ++generation
         try {
             val manager = getSystemService(CameraManager::class.java)
-            val id = manager.cameraIdList.firstOrNull { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK }
+            // Prefer an external camera (XR glasses present their camera this
+            // way), then the back camera, then any camera on the device.
+            val id = manager.cameraIdList.firstOrNull { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_EXTERNAL }
+                ?: manager.cameraIdList.firstOrNull { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK }
                 ?: manager.cameraIdList.firstOrNull() ?: error("No camera")
             val info = manager.getCameraCharacteristics(id)
             orientation = info.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
@@ -143,7 +182,13 @@ class CameraActivity : Activity(), TextureView.SurfaceTextureListener {
         super.onRequestPermissionsResult(code, permissions, results)
         if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) openCamera() else status.setText(R.string.camera_permission)
     }
-    override fun onResume() { super.onResume(); active = true; openCamera() }
+    override fun onResume() {
+        super.onResume()
+        active = true
+        openCamera()
+        main.removeCallbacks(preCaptureLoop)
+        main.post(preCaptureLoop)
+    }
     private fun closeCamera() {
         generation++
         session?.close(); session = null
@@ -154,6 +199,10 @@ class CameraActivity : Activity(), TextureView.SurfaceTextureListener {
     }
     override fun onStop() {
         active = false
+        main.removeCallbacks(preCaptureLoop)
+        // PreCaptureBuffer keeps its latest frame (with its timestamp) so
+        // VoiceActivity can still pair a recent frame with speech; stale
+        // frames are rejected by PreCaptureBuffer.isFresh at the consumer.
         closeCamera()
         super.onStop()
     }
