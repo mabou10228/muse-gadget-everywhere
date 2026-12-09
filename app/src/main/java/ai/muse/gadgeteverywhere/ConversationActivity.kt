@@ -59,6 +59,16 @@ class ConversationActivity : Activity(), RecognitionListener {
     private lateinit var toggle: android.widget.ImageButton
     private lateinit var toggleLabel: TextView
     private lateinit var bars: LevelBarsView
+    private lateinit var chatScroll: android.widget.ScrollView
+    private lateinit var chatList: LinearLayout
+
+    // Chat-style history shown in the space above the control
+    // stack: the last few exchanges, rendered locally from texts
+    // this screen already has (the sent utterance, the spoken
+    // reply), so it costs the send path nothing in any mode.
+    private data class ChatExchange(val userText: String, var replyText: String? = null)
+    private val chatLog = ArrayDeque<ChatExchange>()
+    private var lastRecordedReply = ""
     private val thread = HandlerThread("muse-conversation-camera")
     private lateinit var worker: Handler
     private val main = Handler(Looper.getMainLooper())
@@ -202,6 +212,10 @@ class ConversationActivity : Activity(), RecognitionListener {
                 if (speakingNow) {
                     val spoken = result.optJSONObject("payload")?.optString("text") ?: ""
                     if (spoken.isNotBlank()) { lastSpokenText = spoken; lastSpokenAtMs = System.currentTimeMillis() }
+                    if (spoken.isNotBlank() && spoken != lastRecordedReply) {
+                        lastRecordedReply = spoken
+                        attachReply(spoken)
+                    }
                 }
                 // The reply becomes audible: the same-turn merge window
                 // for follow-up utterances closes here.
@@ -486,15 +500,38 @@ class ConversationActivity : Activity(), RecognitionListener {
         // scenes, so snapshots and the scene memo keep working.
         window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
         val density = resources.displayMetrics.density
-        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+        }
+        // The history fills the space above the control stack,
+        // newest exchange at the bottom, packed against the stack
+        // the way a chat app reads.
+        chatList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.BOTTOM
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            setPadding((24 * density).toInt(), (16 * density).toInt(), (24 * density).toInt(), (8 * density).toInt())
+        }
+        chatScroll = android.widget.ScrollView(this).apply {
+            isFillViewport = true
+            overScrollMode = android.view.View.OVER_SCROLL_NEVER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            addView(chatList)
+        }
+        root.addView(chatScroll)
         val stack = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setBackgroundColor(Color.BLACK)
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
             )
             setPadding((24 * density).toInt(), 0, (24 * density).toInt(), (20 * density).toInt())
         }
@@ -569,6 +606,63 @@ class ConversationActivity : Activity(), RecognitionListener {
         stack.addView(toggleLabel)
         root.addView(stack)
         setContentView(root)
+    }
+
+    private fun chatBubble(text: String, mine: Boolean, latest: Boolean): TextView {
+        val density = resources.displayMetrics.density
+        return Ui.bodyText(this, 14f).apply {
+            this.text = text
+            maxWidth = (resources.displayMetrics.widthPixels * 0.82).toInt()
+            setPadding((12 * density).toInt(), (7 * density).toInt(), (12 * density).toInt(), (7 * density).toInt())
+            setTextColor(getColor(if (latest) R.color.ink else R.color.ink_dim))
+            if (mine) setBackgroundResource(R.drawable.bg_chat_user)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = if (mine) Gravity.END else Gravity.START
+                topMargin = (3 * density).toInt()
+                bottomMargin = (3 * density).toInt()
+            }
+        }
+    }
+
+    private fun renderChat() {
+        if (!::chatList.isInitialized) return
+        chatList.removeAllViews()
+        val density = resources.displayMetrics.density
+        chatLog.forEachIndexed { index, exchange ->
+            val latest = index == chatLog.size - 1
+            if (index > 0) {
+                chatList.addView(android.view.View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(1, (8 * density).toInt())
+                })
+            }
+            chatList.addView(chatBubble(exchange.userText, mine = true, latest = latest))
+            exchange.replyText?.let { chatList.addView(chatBubble(it, mine = false, latest = latest)) }
+        }
+        chatScroll.post { chatScroll.fullScroll(android.view.View.FOCUS_DOWN) }
+    }
+
+    private fun recordUserTurn(text: String, continuation: Boolean) {
+        if (continuation && chatLog.isNotEmpty()) {
+            val last = chatLog.removeLast()
+            chatLog.addLast(ChatExchange(last.userText + " " + text, last.replyText))
+        } else {
+            chatLog.addLast(ChatExchange(text))
+            while (chatLog.size > 5) chatLog.removeFirst()
+        }
+        renderChat()
+    }
+
+    private fun attachReply(text: String) {
+        val last = chatLog.lastOrNull() ?: return
+        when {
+            last.replyText == null -> { last.replyText = text; renderChat() }
+            replyPending && last.replyText != text -> {
+                last.replyText = last.replyText + "\n" + text; renderChat()
+            }
+        }
     }
 
     private fun startConversation() {
@@ -1649,6 +1743,7 @@ class ConversationActivity : Activity(), RecognitionListener {
         status.text = ""
         // No spoken filler any more: the wait is shown on screen by the
         // bars' thinking state (a peak travelling left to right).
+        recordUserTurn(text, continuation)
         replyPending = true
         replyStarted = false
         replyIdlePolls = 0
