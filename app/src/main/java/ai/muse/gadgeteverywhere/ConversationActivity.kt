@@ -55,7 +55,6 @@ import org.json.JSONObject
 @Suppress("DEPRECATION")
 class ConversationActivity : Activity(), RecognitionListener {
     private lateinit var status: TextView
-    private lateinit var transcript: TextView
     private lateinit var toggle: android.widget.ImageButton
     private lateinit var toggleLabel: TextView
     private lateinit var bars: LevelBarsView
@@ -69,6 +68,12 @@ class ConversationActivity : Activity(), RecognitionListener {
     private data class ChatExchange(val userText: String, var replyText: String? = null)
     private val chatLog = ArrayDeque<ChatExchange>()
     private var lastRecordedReply = ""
+    // The in-progress utterance as a tentative bubble at the end of
+    // the chat list: partial results update this one view in place,
+    // and when the utterance is sent, renderChat rebuilds the list
+    // with the firmed exchange in its place (the reference is dropped
+    // there). A session that ends with nothing sent removes it.
+    private var provisionalBubble: TextView? = null
     private val thread = HandlerThread("muse-conversation-camera")
     private lateinit var worker: Handler
     private val main = Handler(Looper.getMainLooper())
@@ -125,8 +130,11 @@ class ConversationActivity : Activity(), RecognitionListener {
             // A gate session that never becomes ready may be starved by
             // the stopped monitor record holding the mic: switch the
             // hand-off to a full release and retry once; after that,
-            // give up on the session and return to monitoring.
-            if (sessionActive && !sessionReady && System.currentTimeMillis() - sessionStartMs > 2500L) {
+            // give up on the session and return to monitoring. A
+            // barge-watch session is exempt: it is best-effort by
+            // design, and retrying it as a direct session mid-reply
+            // would open a recogniser that hears only the playback.
+            if (sessionActive && !sessionReady && !bargeWatch && System.currentTimeMillis() - sessionStartMs > 2500L) {
                 ignoreNextError = true
                 recognizer?.cancel()
                 sessionActive = false
@@ -179,6 +187,7 @@ class ConversationActivity : Activity(), RecognitionListener {
                 if (replyMode == "shallow") {
                     val text = lastPartialText
                     feedFastSent = true
+                    feedFastText = text
                     closeFeed()
                     logSession("shallow_fast", -1, true)
                     // Mirror onResults: hand this utterance's paired
@@ -196,14 +205,32 @@ class ConversationActivity : Activity(), RecognitionListener {
                 ignoreNextError = true
                 recognizer?.cancel()
                 unmuteBeeps(); abandonFocus()
-                // A shallow fast-sent utterance must not be sent twice
-                // when its session's callback never arrives.
-                val rescued = lastPartialText.isNotBlank() && !feedFastSent
-                feedFastSent = false
-                logSession(if (rescued) "timeout_rescued" else "timeout", -1, rescued)
-                val partial = lastPartialText
-                endDirectSession()
-                if (rescued) sendTranscript(partial)
+                if (bargeWatch && !textBargeStopped) {
+                    // A watch session silent for 12 s during playback:
+                    // anything it held would be leak, never an
+                    // utterance. Drop it silently; the swallow flag
+                    // eats the cancel's late callbacks.
+                    bargeWatch = false
+                    bargeWatchSwallow = true
+                    endDirectSession()
+                } else if (feedFastSent) {
+                    // The fast-sent session never delivered a final
+                    // result: the latest partial is all there is, so
+                    // the remainder logic runs against it instead of
+                    // the result. The sent fragment itself must not
+                    // be sent twice.
+                    feedFastSent = false
+                    val candidate = lastPartialText
+                    sendFastRemainder(candidate)
+                    feedFastText = ""
+                    endDirectSession()
+                } else {
+                    val rescued = lastPartialText.isNotBlank()
+                    logSession(if (rescued) "timeout_rescued" else "timeout", -1, rescued)
+                    val partial = lastPartialText
+                    endDirectSession()
+                    if (rescued) sendTranscript(partial) else clearProvisional()
+                }
             }
             LocalClient.execute(this@ConversationActivity, "speech.status", JSONObject()) { result ->
                 val state = result.optJSONObject("payload")?.optString("state") ?: ""
@@ -261,6 +288,19 @@ class ConversationActivity : Activity(), RecognitionListener {
                 feedThroughPlayback = true
                 bargeCandidate = ""
                 textBargeStopped = false
+            } else if (asrEngine() == "feed" && !sessionActive && conversationOn) {
+                // Playback with no live session: open a watch-only
+                // feed session so partials keep arriving while Muse
+                // speaks. Until this build the text barge-in stage
+                // required a session to already be live at playback
+                // start - but the session that produced this reply
+                // has normally just ended, so the stage almost never
+                // ran at all (field failure, 2026-12-14: a deliberate
+                // talk-over never stopped the reply).
+                feedThroughPlayback = true
+                bargeCandidate = ""
+                textBargeStopped = false
+                startBargeWatchSession()
             } else {
                 if (listening) { guardCancelling = true; recognizer?.cancel(); listening = false }
                 if (sessionActive) {
@@ -278,6 +318,11 @@ class ConversationActivity : Activity(), RecognitionListener {
             bargePeakRms = 0.0
             bargeTriggered = false
             bargeMaxRun = 0
+            bargeLoudRun = 0
+            bargePartialSeen = false
+            bargePartialLen = 0
+            bargeEchoMatch = false
+            lastBargeDebugNorm = ""
             vadPeak = 0f
             bargeTriggerUsed = 0.0
             leakBaseline = 0.0
@@ -299,7 +344,29 @@ class ConversationActivity : Activity(), RecognitionListener {
             if (pipeState == PipeState.PLAYBACK) {
                 if (bargePeakRms > 0.0 && !bargeTriggered) {
                     DeviceBridge.current?.emit("barge.debug", JSONObject().put("peak_rms", bargePeakRms.toInt()).put("source", micSourceLabel).put("triggered", false)
-                        .put("baseline", leakBaseline.toInt()).put("trigger", bargeTriggerUsed.toInt()).put("max_run", bargeMaxRun).put("vad_peak", vadPeak))
+                        .put("baseline", leakBaseline.toInt()).put("trigger", bargeTriggerUsed.toInt()).put("max_run", bargeMaxRun).put("vad_peak", vadPeak)
+                        .put("loud_run", bargeLoudRun).put("partial_seen", bargePartialSeen).put("partial_len", bargePartialLen).put("echo_match", bargeEchoMatch))
+                }
+                if (bargeWatch) {
+                    bargeWatch = false
+                    if (!textBargeStopped && sessionActive) {
+                        // Playback ended and nobody barged in: the
+                        // watch session heard only the reply's leak.
+                        // Tear it down silently (manual teardown, not
+                        // endDirectSession: the monitor record never
+                        // stopped, so there is nothing to resume) and
+                        // swallow its late callbacks.
+                        bargeWatchSwallow = true
+                        try { recognizer?.cancel() } catch (_: Exception) { }
+                        sessionActive = false
+                        sessionIsFeed = false
+                        listening = false
+                        closeFeed()
+                    }
+                    // Otherwise the user barged in and the watch
+                    // session graduates into his utterance session:
+                    // the assignment below flips the pipeline back
+                    // to FEED and its result delivers normally.
                 }
                 // If the feed session survived playback, the pipeline
                 // goes back to streaming to it; otherwise plain monitor.
@@ -389,6 +456,17 @@ class ConversationActivity : Activity(), RecognitionListener {
     // test shows WHY a playback was or was not interrupted.
     @Volatile private var bargeMaxRun = 0
     @Volatile private var bargeTriggerUsed = 0.0
+    // Current above-trigger run length in the playback branch,
+    // mirrored out of the mic thread so the stop-decision snapshots
+    // (checkTextBarge, releaseGuard) can report it.
+    @Volatile private var bargeLoudRun = 0
+    // What the text barge-in stage saw during the current playback:
+    // whether any partial arrived, its normalised length, and whether
+    // the latest one was rejected as an echo of the spoken reply.
+    @Volatile private var bargePartialSeen = false
+    @Volatile private var bargePartialLen = 0
+    @Volatile private var bargeEchoMatch = false
+    private var lastBargeDebugNorm = ""
     private var bargeRecord: AudioRecord? = null
     @android.annotation.SuppressLint("MissingPermission")
     private fun startBargeMonitor() {
@@ -492,8 +570,8 @@ class ConversationActivity : Activity(), RecognitionListener {
         thread.start()
         worker = Handler(thread.looper)
         // Gemini Live-style layout: pure black (which the XR compositor
-        // can treat as transparent), an empty centre, and a bottom stack
-        // of live captions, one small status line, flat level bars,
+        // can treat as transparent), the chat history in the centre,
+        // and a bottom stack of one small status line, flat level bars,
         // and one large circular control with a label - the shipped
         // Live arrangement. The camera has no preview any more: it feeds
         // the pre-capture buffer through an ImageReader behind the
@@ -535,11 +613,11 @@ class ConversationActivity : Activity(), RecognitionListener {
             )
             setPadding((24 * density).toInt(), 0, (24 * density).toInt(), (20 * density).toInt())
         }
-        transcript = Ui.bodyText(this, 18f).apply {
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        }
-        stack.addView(transcript)
+        // No separate live-caption line any more: recognition text
+        // goes straight into the chat view as a provisional bubble
+        // (see showProvisional), so the user's words appear exactly
+        // once on screen - first tentatively, then as the sent
+        // exchange's bubble.
         status = Ui.bodyText(this).apply {
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
@@ -627,9 +705,34 @@ class ConversationActivity : Activity(), RecognitionListener {
         }
     }
 
+    // Show the in-progress recognition as a tentative user bubble
+    // at the end of the chat list. Partials arrive frequently, so
+    // this updates the one view in place - the list is rebuilt only
+    // when an exchange is actually recorded (renderChat), at which
+    // point the provisional reference is dropped with the old views.
+    private fun showProvisional(text: String) {
+        if (!::chatList.isInitialized) return
+        val bubble = provisionalBubble
+        if (bubble == null) {
+            val created = chatBubble(text, mine = true, latest = true)
+            created.setTextColor(getColor(R.color.ink_dim))
+            provisionalBubble = created
+            chatList.addView(created)
+        } else {
+            bubble.text = text
+        }
+        chatScroll.post { chatScroll.fullScroll(android.view.View.FOCUS_DOWN) }
+    }
+
+    private fun clearProvisional() {
+        provisionalBubble?.let { try { chatList.removeView(it) } catch (_: Exception) { } }
+        provisionalBubble = null
+    }
+
     private fun renderChat() {
         if (!::chatList.isInitialized) return
         chatList.removeAllViews()
+        provisionalBubble = null
         val density = resources.displayMetrics.density
         chatLog.forEachIndexed { index, exchange ->
             val latest = index == chatLog.size - 1
@@ -726,6 +829,8 @@ class ConversationActivity : Activity(), RecognitionListener {
         main.removeCallbacks(watchdog)
         main.removeCallbacks(sceneSampler)
         stopBargeMonitor()
+        clearProvisional()
+        bargeWatch = false
         echoGuarded = false
         replyPending = false
         replyStarted = false
@@ -922,6 +1027,12 @@ class ConversationActivity : Activity(), RecognitionListener {
     // Shallow fast path: the stable partial was already sent as the
     // utterance; the session's own late result/error is swallowed.
     @Volatile private var feedFastSent = false
+    // What the fast path actually sent, kept so the session's final
+    // result can be compared against it: if the final text extends
+    // the sent fragment, the remainder still belongs to the user and
+    // is sent as a continuation instead of being swallowed with the
+    // rest of the result.
+    @Volatile private var feedFastText = ""
     @Volatile private var beepSessionGen = 0
     private fun watchForSilentSessionEnd() {
         if (asrEngine() == "feed") return // no mute machinery in feed mode
@@ -1081,13 +1192,9 @@ class ConversationActivity : Activity(), RecognitionListener {
             var loudRunPlayback = 0
             var chunksSeen = 0L
             var vadPeakMonitor = 0f
-            val windowRms = DoubleArray(5)
-            var windowSum = 0.0
-            var windowIdx = 0
-            var windowCount = 0
             var ducked = false
             var duckAtMs = 0L
-            var duckLoudTotal = 0
+            var loudGapPlayback = 0
             var lastPipeState = pipeState
             while (gateActive && gen == gateGeneration) {
                 if (monitorPaused) { try { Thread.sleep(30) } catch (_: Exception) { }; continue }
@@ -1212,72 +1319,62 @@ class ConversationActivity : Activity(), RecognitionListener {
                         if (leakSamples < 4) {
                             leakSum += rms; leakSamples++
                             if (leakSamples == 4) leakBaseline = leakSum / 4.0
-                            loudChunks = 0
                             loudRunPlayback = 0
+                            loudGapPlayback = 0
                             ducked = false
-                            windowSum = 0.0; windowIdx = 0; windowCount = 0
-                            windowRms.fill(0.0)
                         } else {
-                            // Second field tuning (2026-12-06): requiring
-                            // EVERY chunk above the trigger for ~0.4 s
-                            // never fired at all - real speech dips
-                            // between syllables, and a loud leak baseline
-                            // pushed the trigger out of reach (peaks of
-                            // 592-751 were logged with no trigger). Judge
-                            // a sliding window instead: the mean of the
-                            // last 5 chunks (~0.32 s) above a trigger that
-                            // is capped, plus at least 3 chunks in a row
-                            // individually above it.
+                            // Third field tuning (2026-12-14): the VAD
+                            // is no longer consulted anywhere in the
+                            // playback path. Its probability for the
+                            // user's real speech stayed at ~0.03
+                            // (gate.debug: 216 windows, 0 failures,
+                            // peak 0.038), so every counter gated on
+                            // isSpeechP was dead: ducking engaged but
+                            // the stop valve's count required VAD-
+                            // confirmed chunks and never accumulated
+                            // (barge.debug: peak_rms 10440 over a
+                            // reply, max_run 0, no stop). The level
+                            // logic now mirrors the monitor gate's
+                            // proven fallback instead: a sustained-loud
+                            // run above the leak-relative trigger,
+                            // with the same dip tolerance (up to 2
+                            // quieter chunks between syllables do not
+                            // break the run).
                             val trigger = (leakBaseline * BARGE_TRIGGER_MULTIPLIER)
                                 .coerceIn(BARGE_TRIGGER_FLOOR, BARGE_TRIGGER_CAP)
                             bargeTriggerUsed = trigger
-                            // Same sustained-loud fallback as the
-                            // monitor gate: if the VAD never confirms
-                            // yet the loud sound sustains (~0.7 s),
-                            // treat it as speech for the duck stage,
-                            // so a broken VAD cannot make replies
-                            // talk over the user either.
-                            if (rms > trigger) loudRunPlayback++ else loudRunPlayback = 0
-                            val isSpeechP = isSpeech || loudRunPlayback >= 11
-                            val slot = windowIdx % windowRms.size
-                            windowSum += rms - windowRms[slot]
-                            windowRms[slot] = rms
-                            windowIdx++
-                            if (windowCount < windowRms.size) windowCount++
-                            if (rms > trigger && isSpeechP) {
-                                loudChunks++
-                                if (loudChunks > bargeMaxRun) bargeMaxRun = loudChunks
-                            } else loudChunks = 0
-                            // Ducking stage (2026-12-07): two loud chunks
-                            // in a row already dip the reply to 15%
-                            // volume, so the user hears it yield the
-                            // moment he starts speaking. A false duck is
-                            // only a brief dip, so this can be fast; the
-                            // full stop below stays the strict stage.
-                            if (!ducked && loudChunks >= 2) {
-                                ducked = true; duckAtMs = System.currentTimeMillis(); duckLoudTotal = 0
+                            if (rms > trigger) { loudRunPlayback++; loudGapPlayback = 0 }
+                            else {
+                                loudGapPlayback++
+                                if (loudGapPlayback > 2) { loudRunPlayback = 0; loudGapPlayback = 0 }
+                            }
+                            bargeLoudRun = loudRunPlayback
+                            if (loudRunPlayback > bargeMaxRun) bargeMaxRun = loudRunPlayback
+                            // Ducking stage: two above-trigger chunks
+                            // already dip the reply to 15% volume, so
+                            // the user hears it yield the moment he
+                            // starts speaking. A false duck is only a
+                            // brief dip, so this can be fast; the full
+                            // stop below stays the strict stage.
+                            if (!ducked && loudRunPlayback >= 2) {
+                                ducked = true; duckAtMs = System.currentTimeMillis()
                                 DeviceBridge.current?.emit("barge.duck", JSONObject().put("trigger", trigger.toInt()))
                                 main.post { try { DeviceBridge.current?.media?.duckSpeech(true) } catch (_: Exception) { } }
                             }
-                            if (ducked && rms > trigger && isSpeechP) duckLoudTotal++
-                            if (ducked && loudChunks == 0 && System.currentTimeMillis() - duckAtMs > 700L) {
-                                ducked = false; duckLoudTotal = 0
+                            if (ducked && loudRunPlayback == 0 && System.currentTimeMillis() - duckAtMs > 700L) {
+                                ducked = false
                                 main.post { try { DeviceBridge.current?.media?.duckSpeech(false) } catch (_: Exception) { } }
                             }
-                            // The level stage no longer stops the reply
-                            // on its own judgement of a short burst: field
-                            // logs showed the user's interjections are
-                            // short phrases whose loud runs (1-2 chunks)
-                            // never met any run/mean criterion, so the
-                            // reply talked over him while ducked. Stopping
-                            // is the text stage's job now (a partial that
-                            // is not the reply's own words - see
-                            // onPartialResults). This cumulative valve is
-                            // only the safety net for sound the recogniser
-                            // never turns into words: about 0.75 s of loud
-                            // chunks accumulated while ducked.
-                            if (ducked && duckLoudTotal >= 12) {
-                                duckLoudTotal = 0
+                            // Stop valve: about 0.9 s of sustained
+                            // above-trigger loudness while ducked stops
+                            // the reply outright. Stopping is normally
+                            // the text stage's job (a partial that is
+                            // not the reply's own words - see
+                            // onPartialResults); this valve is the
+                            // safety net for sound the recogniser never
+                            // turns into words, and it no longer waits
+                            // for a VAD that never confirms.
+                            if (ducked && loudRunPlayback >= 14) {
                                 main.post { interruptFromPipeline() }
                             }
                         }
@@ -1303,11 +1400,15 @@ class ConversationActivity : Activity(), RecognitionListener {
         if (pipeState != PipeState.PLAYBACK || !conversationOn) return
         DeviceBridge.current?.emit("barge.debug", JSONObject()
             .put("peak_rms", bargePeakRms.toInt()).put("source", micSourceLabel).put("triggered", true)
-            .put("baseline", leakBaseline.toInt()).put("trigger", bargeTriggerUsed.toInt()).put("max_run", bargeMaxRun))
+            .put("baseline", leakBaseline.toInt()).put("trigger", bargeTriggerUsed.toInt()).put("max_run", bargeMaxRun)
+            .put("loud_run", bargeLoudRun).put("partial_seen", bargePartialSeen).put("partial_len", bargePartialLen).put("echo_match", bargeEchoMatch))
         bargeTriggered = true
         lastInterruptMs = System.currentTimeMillis()
         LocalClient.execute(this, "speech.stop", JSONObject()) { }
         echoGuarded = false
+        // A watch session that caught the interrupt graduates into
+        // the user's utterance session below.
+        bargeWatch = false
         if (feedThroughPlayback && sessionActive && feedQueue != null) {
             // The feed session is still live and already holds the
             // interrupting utterance: keep streaming to it and let its
@@ -1441,6 +1542,15 @@ class ConversationActivity : Activity(), RecognitionListener {
     @Volatile private var feedThroughPlayback = false
     @Volatile private var bargeCandidate = ""
     @Volatile private var textBargeStopped = false
+    // A feed session opened BY playback itself (see engageGuard):
+    // it exists only so partials keep arriving while Muse speaks
+    // and the text barge-in stage has something to judge. If the
+    // user barges in, it graduates into his utterance session; if
+    // playback ends first, it is torn down silently and its late
+    // callbacks are swallowed via bargeWatchSwallow (what it heard
+    // is the reply's own leak, never an utterance).
+    @Volatile private var bargeWatch = false
+    @Volatile private var bargeWatchSwallow = false
 
     private fun startFeedSession() {
         if (!conversationOn || listening || sessionActive || echoGuarded || !useGate()) return
@@ -1480,6 +1590,7 @@ class ConversationActivity : Activity(), RecognitionListener {
             sessionActive = true
             sessionIsFeed = true
             feedFastSent = false
+            feedFastText = ""
             sessionSpeechBegan = false
             sessionReady = false
             sessionStartMs = System.currentTimeMillis()
@@ -1487,6 +1598,66 @@ class ConversationActivity : Activity(), RecognitionListener {
             listening = true
             status.text = ""
         } catch (_: Exception) {
+            closeFeed()
+            sessionActive = false
+            sessionIsFeed = false
+            listening = false
+        }
+    }
+
+    // Watch-only feed session, opened by engageGuard when playback
+    // starts with no live session (see bargeWatch). Same plumbing as
+    // startFeedSession, but it deliberately runs WHILE the echo guard
+    // is engaged - that is its whole purpose - and it is flagged so
+    // its results are never mistaken for an utterance (onResults /
+    // onError swallow it unless the user actually barged in).
+    private fun startBargeWatchSession() {
+        if (!conversationOn || sessionActive || !useGate()) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) return
+        try {
+            val pipe = android.os.ParcelFileDescriptor.createPipe()
+            val queue = java.util.concurrent.ArrayBlockingQueue<ByteArray>(48)
+            val out = android.os.ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
+            feedQueue = queue; feedOut = out
+            val preRoll = ringSnapshot()
+            feedWriter = Thread {
+                try {
+                    if (preRoll.isNotEmpty()) out.write(preRoll)
+                    while (!Thread.currentThread().isInterrupted) {
+                        val data = queue.take()
+                        out.write(data)
+                    }
+                } catch (_: Exception) { }
+            }.apply { isDaemon = true; start() }
+            pipeState = PipeState.FEED
+            recognizer?.destroy()
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            recognizer?.setRecognitionListener(this)
+            requestFocus()
+            recognizer?.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+                .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pipe[0])
+                .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
+                .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, android.media.AudioFormat.ENCODING_PCM_16BIT)
+                .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 500L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L))
+            sessionActive = true
+            sessionIsFeed = true
+            feedFastSent = false
+            feedFastText = ""
+            bargeWatch = true
+            sessionSpeechBegan = false
+            sessionReady = false
+            sessionStartMs = System.currentTimeMillis()
+            lastCallbackMs = System.currentTimeMillis()
+            listening = true
+        } catch (_: Exception) {
+            bargeWatch = false
             closeFeed()
             sessionActive = false
             sessionIsFeed = false
@@ -1660,6 +1831,40 @@ class ConversationActivity : Activity(), RecognitionListener {
     // 天気だね" - never ends the conversation.
     private val endPhrase = Regex("^(もういい|終了|しゅうりょう|会話を?終了|終わり|おわり)(して|してください|します|する|だよ|です|よ|ね|かな|わ)*$")
     private fun isEndPhrase(text: String): Boolean = endPhrase.matches(normalizeForEcho(text))
+    // Shallow fast-path remainder: the fast path sent a stable
+    // partial early for speed, but the user often keeps talking -
+    // the session's final text then EXTENDS what was sent, and the
+    // tail is real speech that used to be swallowed with the rest
+    // of the result (field, 2026-12-14: only 「なので 今」 ever
+    // arrived and no reply came). Compare whitespace-insensitively:
+    // an identical final sends nothing; an extending final sends
+    // its tail as a continuation of the same turn (sendTranscript's
+    // pending-merge window supplies the same turn_id); a revising
+    // final keeps the sent text and is only logged.
+    private fun sendFastRemainder(candidateRaw: String) {
+        val sent = feedFastText
+        if (sent.isBlank() || candidateRaw.isBlank()) return
+        val sentNorm = sent.replace(Regex("\\s"), "")
+        val candNorm = candidateRaw.replace(Regex("\\s"), "")
+        if (candNorm == sentNorm) return
+        if (!candNorm.startsWith(sentNorm)) {
+            logSession("shallow_fast_revised", -1, true)
+            return
+        }
+        // Map the normalised prefix length back onto the raw
+        // candidate so the remainder keeps its original wording.
+        var skip = sentNorm.length
+        var idx = 0
+        while (idx < candidateRaw.length && skip > 0) {
+            if (!candidateRaw[idx].isWhitespace()) skip--
+            idx++
+        }
+        val remainder = candidateRaw.substring(idx).trim()
+        if (remainder.isBlank()) return
+        logSession("shallow_fast_remainder", -1, true)
+        if (conversationOn) sendTranscript(remainder)
+    }
+
     private fun sendTranscript(text: String) {
         // Local voice command: an end phrase stops the conversation on
         // the spot (recognition off, any speech stopped, one short
@@ -1737,8 +1942,8 @@ class ConversationActivity : Activity(), RecognitionListener {
                 .put("turn_id", currentTurnId).put("continuation", continuation)
                 .apply { if (wantsImage) lastFramePath?.let { put("image_path", it) }; SceneMemo.current()?.let { put("scene", it) } })
             .put("notify", true).put("ttl_s", 300)) { }
-        // No "sent" confirmation: the utterance already shows as the
-        // transcript, and sending is the normal state. The status line
+        // No "sent" confirmation: the utterance already shows as a
+        // chat bubble, and sending is the normal state. The status line
         // stays for things out of the ordinary (errors, discards).
         status.text = ""
         // No spoken filler any more: the wait is shown on screen by the
@@ -1749,14 +1954,34 @@ class ConversationActivity : Activity(), RecognitionListener {
         replyIdlePolls = 0
     }
     override fun onResults(results: Bundle) {
+        if (bargeWatchSwallow) {
+            // Late result of a watch session torn down at playback
+            // end: it holds leak, never an utterance.
+            bargeWatchSwallow = false
+            listening = false
+            return
+        }
         listening = false
         lastCallbackMs = System.currentTimeMillis()
         muteForEndBeep()
         abandonFocus()
+        if (bargeWatch && !textBargeStopped) {
+            // The watch session finalised on its own mid-reply: what
+            // it heard is the reply's leak, not an utterance. Drop it
+            // silently; the level valve still guards this playback.
+            bargeWatch = false
+            if (sessionActive) endDirectSession() else scheduleRestart()
+            return
+        }
         if (feedFastSent) {
             // The shallow fast path already sent this utterance from
-            // the stable partial; the finalised result is a duplicate.
+            // the stable partial; the finalised result is not a plain
+            // duplicate any more - if it extends the sent fragment,
+            // its tail is real speech and goes out as a continuation.
             feedFastSent = false
+            val finalText = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+            sendFastRemainder(if (finalText.isNotBlank()) finalText else lastPartialText)
+            feedFastText = ""
             if (sessionActive) endDirectSession() else scheduleRestart()
             return
         }
@@ -1769,21 +1994,24 @@ class ConversationActivity : Activity(), RecognitionListener {
         lastFramePath = pendingFramePath
         pendingFramePath = null
         if (text.isNotBlank()) {
-            transcript.setTextColor(getColor(R.color.ink))
-            transcript.text = text
-            if (conversationOn) sendTranscript(text)
+            if (conversationOn) sendTranscript(text) else clearProvisional()
+        } else {
+            // Nothing was said after all: the provisional bubble goes.
+            clearProvisional()
         }
         if (sessionActive) endDirectSession() else scheduleRestart()
     }
     override fun onPartialResults(results: Bundle) {
-        // Live subtitles: show the in-progress recognition so the user can
-        // see their words being picked up; dimmed until the final result.
+        // Live recognition goes straight into the chat view as a
+        // provisional (dimmed) bubble, so the user sees their words
+        // being picked up in the same place they will stay. During
+        // playback the partials are the reply's leak, not the user's
+        // words, so nothing is shown while the echo guard is engaged.
         lastCallbackMs = System.currentTimeMillis()
         val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
         if (text.isNotBlank()) {
             sessionSpeechBegan = true
-            transcript.setTextColor(getColor(R.color.ink_dim))
-            transcript.text = text
+            if (!echoGuarded) showProvisional(text)
             if (text != lastPartialText) {
                 lastPartialText = text
                 lastPartialAtMs = System.currentTimeMillis()
@@ -1806,15 +2034,39 @@ class ConversationActivity : Activity(), RecognitionListener {
     // coherently across two updates.
     private fun checkTextBarge(partial: String) {
         val textNorm = normalizeForEcho(partial)
+        bargePartialSeen = true
+        bargePartialLen = textNorm.length
         if (textNorm.length < 3) return
+        var echo = false
         if (lastSpokenText.isNotBlank() && System.currentTimeMillis() - lastSpokenAtMs < 15_000L) {
             val spokenNorm = normalizeForEcho(lastSpokenText)
-            if (spokenNorm.length >= 8 && spokenNorm.contains(textNorm)) { bargeCandidate = ""; return }
+            if (spokenNorm.length >= 8 && spokenNorm.contains(textNorm)) echo = true
         }
+        bargeEchoMatch = echo
+        // Observability: one snapshot per new partial content, taken
+        // at the moment the stop decision is evaluated - whether a
+        // partial was seen during playback at all, how long it was,
+        // whether it matched the spoken reply (echo), and how loud
+        // the concurrent level run was. The next field session can
+        // verify the mechanism from these alone.
+        if (textNorm != lastBargeDebugNorm) {
+            lastBargeDebugNorm = textNorm
+            DeviceBridge.current?.emit("barge.debug", JSONObject()
+                .put("partial_seen", true).put("partial_len", textNorm.length)
+                .put("echo_match", echo).put("loud_run", bargeLoudRun)
+                .put("max_run", bargeMaxRun).put("triggered", false)
+                .put("baseline", leakBaseline.toInt()).put("trigger", bargeTriggerUsed.toInt()))
+        }
+        if (echo) { bargeCandidate = ""; return }
         val candidate = bargeCandidate
         if (candidate.isNotEmpty() && (textNorm.startsWith(candidate) || candidate.startsWith(textNorm))) {
             textBargeStopped = true
             bargeCandidate = ""
+            DeviceBridge.current?.emit("barge.debug", JSONObject()
+                .put("partial_seen", true).put("partial_len", textNorm.length)
+                .put("echo_match", false).put("loud_run", bargeLoudRun)
+                .put("max_run", bargeMaxRun).put("triggered", true)
+                .put("baseline", leakBaseline.toInt()).put("trigger", bargeTriggerUsed.toInt()))
             DeviceBridge.current?.emit("barge.text", JSONObject().put("text", partial).put("matched", false))
             LocalClient.execute(this, "speech.stop", JSONObject()) { }
         } else {
@@ -1823,11 +2075,30 @@ class ConversationActivity : Activity(), RecognitionListener {
     }
 
     override fun onError(error: Int) {
+        if (bargeWatchSwallow) {
+            // Late error of a watch session torn down at playback
+            // end: expected, and it holds leak, never an utterance.
+            bargeWatchSwallow = false
+            listening = false
+            return
+        }
         if (ignoreNextError && error == SpeechRecognizer.ERROR_CLIENT) { ignoreNextError = false; unmuteBeeps(); return }
+        if (bargeWatch && !textBargeStopped) {
+            // The watch session died mid-reply: end it silently (its
+            // partial would be leak if rescued) and let the level
+            // valve guard the rest of this playback.
+            bargeWatch = false
+            listening = false
+            lastCallbackMs = System.currentTimeMillis()
+            if (sessionActive) endDirectSession()
+            return
+        }
         if (feedFastSent) {
             // The shallow fast path already sent this utterance; the
-            // dying session's error is expected, not a failure.
+            // dying session's error is expected, not a failure. No
+            // final result will arrive, so there is no remainder.
             feedFastSent = false
+            feedFastText = ""
             listening = false
             lastCallbackMs = System.currentTimeMillis()
             if (sessionActive) { logSession("shallow_fast", error, true); endDirectSession() }
@@ -1857,7 +2128,7 @@ class ConversationActivity : Activity(), RecognitionListener {
                 status.text = getString(R.string.voice_error, error)
             }
             endDirectSession()
-            if (rescued && conversationOn) sendTranscript(partial)
+            if (rescued && conversationOn) sendTranscript(partial) else if (!rescued) clearProvisional()
             return
         }
         // A client error caused by the echo guard's own cancel is not a
@@ -1872,6 +2143,9 @@ class ConversationActivity : Activity(), RecognitionListener {
     override fun onReadyForSpeech(params: Bundle?) { lastCallbackMs = System.currentTimeMillis(); lastPartialText = ""; lastPartialAtMs = 0L; sessionReady = true }
     override fun onBeginningOfSpeech() {
         lastCallbackMs = System.currentTimeMillis()
+        // A new utterance starts from a clean slate: any provisional
+        // bubble a previous dead session left behind is stale.
+        if (!echoGuarded) clearProvisional()
         // Speech cancels the silent-session watch: unmute right away.
         sessionSpeechBegan = true
         main.removeCallbacks(beepUnmuteRunnable)
