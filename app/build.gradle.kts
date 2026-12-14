@@ -1,3 +1,5 @@
+import java.net.URL
+
 plugins {
     id("com.android.application")
     id("com.chaquo.python")
@@ -65,6 +67,36 @@ android {
     }
 }
 
+// Silero VAD model: a 2.2 MB binary that cannot live in this repo's
+// text-based file flow, so it is fetched at build time into a
+// generated assets dir (pinned by size check) and wired in through
+// the variant sources API (AGP 9 removed the legacy sourceSets
+// assets.srcDir route). The app degrades to level-only gating if
+// the asset is somehow absent at runtime.
+abstract class FetchVadModelTask : DefaultTask() {
+    @get:org.gradle.api.tasks.OutputDirectory
+    abstract val outputDir: org.gradle.api.file.DirectoryProperty
+
+    @org.gradle.api.tasks.TaskAction
+    fun fetch() {
+        val out = outputDir.get().file("silero_vad.onnx").asFile
+        if (!out.isFile || out.length() < 1_000_000L) {
+            out.parentFile.mkdirs()
+            URL("https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx")
+                .openStream().use { input -> out.outputStream().use { input.copyTo(it) } }
+        }
+        check(out.length() in 1_000_000L..4_000_000L) { "silero_vad.onnx size looks wrong: ${out.length()}" }
+    }
+}
+val fetchVadModel = tasks.register<FetchVadModelTask>("fetchVadModel") {
+    outputDir.set(layout.buildDirectory.dir("generated/vadAssets"))
+}
+androidComponents {
+    onVariants { variant ->
+        variant.sources.assets?.addGeneratedSourceDirectory(fetchVadModel, FetchVadModelTask::outputDir)
+    }
+}
+
 chaquopy {
     defaultConfig {
         // Build machine must have this exact Python (Chaquopy looks for
@@ -93,8 +125,12 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-dash:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
     implementation("androidx.media3:media3-session:1.5.1")
+    // 1.32.0: verified locally that all 64-bit .so LOAD segments are
+    // 0x4000-aligned (the repo's 16K check rejected 1.20.0's 4K libs).
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
+    implementation("com.google.mlkit:image-labeling:17.0.9")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")

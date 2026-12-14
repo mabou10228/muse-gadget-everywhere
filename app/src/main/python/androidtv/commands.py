@@ -39,6 +39,7 @@ SPECS = {
     "speech.say": spec("Speak text using the installed Android TTS engine. Returns a job; speech.status confirms completion.",
                        {"text": TEXT}, {"language": field("string", "BCP-47 language tag, e.g. zh-TW or en-US."),
                                         "rate": field("number", "Speech rate 0.5..2.0.")}),
+    "speech.filler": spec("Play a short cached 'thinking' cue in the edge-tts voice if no reply is being spoken or synthesised yet."),
     "speech.stop": spec("Stop speaking."),
     "speech.status": spec("TTS initialization, supported current voice and observed utterance state."),
     "voice.listen": spec("Open the visible push-to-talk screen. Recording starts only when the user taps Listen."),

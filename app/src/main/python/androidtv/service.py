@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 import time
 import uuid
@@ -119,8 +120,25 @@ async def _observe(service, runtime):
                 last_delivery = time.monotonic()
                 # Stable event ID lets the recipient recognize an ambiguous retry.
                 # Network acknowledgements do not guarantee exactly-once delivery.
+                data = json.loads(pending["data"])
+                # Inline small workspace images (e.g. a voice event's
+                # image_path snapshot) so the receiving Muse gets the
+                # picture itself in the same message instead of having to
+                # fetch the file chunk by chunk afterwards.
+                try:
+                    import base64 as _b64
+                    _rel = data.get("image_path") or data.get("path")
+                    if isinstance(_rel, str) and _rel.lower().endswith((".jpg", ".jpeg", ".png")):
+                        _root = runtime.executor.workspace.root
+                        _full = os.path.join(_root, _rel)
+                        if os.path.isfile(_full) and os.path.getsize(_full) <= 65536:
+                            with open(_full, "rb") as _fh:
+                                data["image_b64"] = _b64.b64encode(_fh.read()).decode("ascii")
+                            data["image_mime"] = "image/png" if _rel.lower().endswith(".png") else "image/jpeg"
+                except Exception:
+                    pass
                 message = json.dumps({"event_id": pending["id"], "type": pending["type"],
-                                      "data": json.loads(pending["data"])})
+                                      "data": data})
                 try:
                     reply = await session.send_chat(message, event_session)
                     accepted = bool(reply.get("ok"))
